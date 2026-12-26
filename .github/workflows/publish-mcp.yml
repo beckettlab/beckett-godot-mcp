@@ -1,0 +1,38 @@
+# Publishes server.json to the MCP registry (registry.modelcontextprotocol.io).
+#
+# The release script starts it once a version is out. By hand: Actions > publish-mcp > Run workflow, and pick the
+# release tag. The registry knows this repository by the OIDC token GitHub gives the job, so there is no secret to
+# keep. It takes each version once, for good: a second run for the same version fails.
+name: publish-mcp
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # From https://github.com/modelcontextprotocol/registry/releases. Change both lines together. The registry
+      # refuses a publisher that is too old.
+      PUBLISHER_VERSION: v1.8.43
+      PUBLISHER_SHA256: e648d3fb336d7d80e3a4b3e4cdf34fd3af0aeec7c97f5e3d31ef38ef5f59b4e1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch mcp-publisher
+        run: |
+          curl -fsSL -o p.tar.gz "https://github.com/modelcontextprotocol/registry/releases/download/$PUBLISHER_VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$PUBLISHER_SHA256  p.tar.gz" | sha256sum -c -
+          tar xzf p.tar.gz mcp-publisher
+
+      - name: Publish server.json
+        run: |
+          ./mcp-publisher validate
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
