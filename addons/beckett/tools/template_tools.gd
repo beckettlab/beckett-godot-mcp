@@ -20,6 +20,7 @@ var server
 
 const CallArgs := preload("res://addons/beckett/core/callargs.gd")
 const PathGuard := preload("res://addons/beckett/core/path_guard.gd")  # the read rule for a template folder, the write rule for what it is copied to
+const Journal := preload("res://addons/beckett/core/change_journal.gd")  # what op=undo can take back
 const BUNDLED_DIR := "res://addons/beckett/templates"
 const PROJECT_DIR := "res://.beckett/templates"
 
@@ -101,6 +102,7 @@ func _apply_template(args: Dictionary) -> Dictionary:
 		var fname := str(f)
 		var to := "res://" + fname
 		var text := FileAccess.get_file_as_string(src.path_join(fname))
+		Journal.before(to)
 		var out := FileAccess.open(to, FileAccess.WRITE)
 		if out == null:
 			return {"error": "Cannot write %s (%s)" % [to, error_string(FileAccess.get_open_error())],
@@ -128,6 +130,7 @@ func _apply_template(args: Dictionary) -> Dictionary:
 			main_skipped = str(mg["error"])
 			main_scene = ""
 	if not main_scene.is_empty() and FileAccess.file_exists(main_scene):
+		Journal.before_value("setting:application/run/main_scene")
 		ProjectSettings.set_setting("application/run/main_scene", main_scene)
 		ProjectSettings.save()
 		if Engine.is_editor_hint() and bool(manifest.get("open", true)):

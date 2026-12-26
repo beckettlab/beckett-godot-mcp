@@ -78,7 +78,7 @@ param(
     # The Lite (L1-L4) tool count. Like tests/smoke.ps1's "advertises exactly N" check,
     # dev/glama-dump-tools.ps1's note and both probe counts in .github/workflows/ci.yml,
     # it is a release.ps1 count site: heal a changed surface with -FixCounts.
-    [int]$ExpectedTools = 56,
+    [int]$ExpectedTools = 57,
 
     [int]$BootTimeoutSec = 120
 )

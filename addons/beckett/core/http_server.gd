@@ -57,6 +57,10 @@ var _last_heartbeat_msec: int = 0
 # recurses into itself until the stack overflows and the editor crashes ("Task 'save'
 # already exists" on the 2nd save_scene). Nested ticks no-op; the outer one finishes.
 var _in_process: bool = false
+## True while mcp_server is still working on the scene tabs after op=undo (its tab_steps): requests wait, unread.
+var paused: bool = false
+# Set by hold_rest_of_frame, cleared every frame: the requests still waiting are served on the next one.
+var _hold: bool = false
 
 
 func start(p_port: int, bind_address: String = "127.0.0.1") -> int:
@@ -102,8 +106,12 @@ func _process(_delta: float) -> void:
 			_last_activity_msec = Time.get_ticks_msec()
 
 	# Service existing connections.
+	_hold = false
 	var keep: Array[Dictionary] = []
 	for c in _clients:
+		if paused or _hold:
+			keep.append(c)  # untouched until the next frame
+			continue
 		var peer: StreamPeerTCP = c["peer"]
 		peer.poll()
 		var status := peer.get_status()
@@ -144,6 +152,14 @@ func _update_responsiveness() -> void:
 		return
 	if OS.low_processor_usage_mode_sleep_usec > _BOOST_SLEEP_USEC:
 		OS.low_processor_usage_mode_sleep_usec = _BOOST_SLEEP_USEC
+
+
+## Serve no more requests this frame: the ones still waiting stay connected and are read on the next frame.
+## mcp_server calls it after a tool call that switched the editor's edited scene. Godot 4.7.2 can crash when a
+## scene enters and leaves the edited slot within one frame, and every request waiting here runs in this frame,
+## so two parallel calls that each switch scenes would do exactly that.
+func hold_rest_of_frame() -> void:
+	_hold = true
 
 
 ## Returns 0 if the request is not fully received yet; -1 once handled & closed.

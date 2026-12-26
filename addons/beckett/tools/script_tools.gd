@@ -12,6 +12,7 @@ const Internals := preload("res://addons/beckett/core/internals.gd")  # attach_s
 const ProjectToolsScript := preload("res://addons/beckett/tools/project_tools.gd")
 const WarningCheck := preload("res://addons/beckett/core/warning_check.gd")
 const PathGuard := preload("res://addons/beckett/core/path_guard.gd")
+const Journal := preload("res://addons/beckett/core/change_journal.gd")  # what op=undo can take back
 const PersistGuard := preload("res://addons/beckett/core/persist_guard.gd")  # attach_script inside an instanced scene
 const CallArgs := preload("res://addons/beckett/core/callargs.gd")  # flags arrive as text from lenient clients
 
@@ -141,6 +142,7 @@ func _write_script(args: Dictionary) -> Dictionary:
 		if not v["valid"]:
 			return _heal_echo(v, {"error": "Refusing to write: script does not compile (%s).%s" % [v["detail"], synced],
 				"suggestion": "Fix the error or pass validate=false to force. Use describe_class/find_methods to confirm the API."})
+	Journal.before(path)
 	var dir := path.get_base_dir()
 	if dir != "" and not DirAccess.dir_exists_absolute(dir):
 		DirAccess.make_dir_recursive_absolute(dir)
@@ -195,7 +197,7 @@ func _attach_script(args: Dictionary) -> Dictionary:
 	if Internals.is_beckett_path((scr as Script).resource_path):
 		return {"error": Internals.file_text(path)}
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP attach_script")
+	ur.create_action(Journal.step("MCP attach_script"))
 	ur.add_do_property(node, "script", scr)
 	ur.add_undo_property(node, "script", node.get_script())
 	ur.commit_action()
@@ -252,6 +254,7 @@ func _script_patch(args: Dictionary) -> Dictionary:
 		if not v["valid"]:
 			return _heal_echo(v, {"error": "Refusing to write: result does not compile (%s).%s" % [v["detail"], synced],
 				"suggestion": "Adjust the edits, or pass validate=false to force."})
+	Journal.before(path)
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if f == null:
 		return {"error": "Cannot open for write: %s (%s)" % [path, error_string(FileAccess.get_open_error())]}

@@ -34,7 +34,7 @@ const _INT_TAG_ESCAPED := "\\u0001int:"
 ## launch, with the endpoint URL (and the auth token in it) in argv: one hijacked publish and
 ## it runs on every user's machine. Bumped deliberately, once per release: look up the
 ## current `npm view mcp-remote version`, read what changed, edit this one line. Never float it.
-const MCP_REMOTE_VERSION := "0.14.3"
+const MCP_REMOTE_VERSION := "0.19.1"
 
 ## Every file INSIDE the project that the writers below put our endpoint URL into. With auth
 ## on, that URL carries the token (/mcp/<token>), so core/export_filter.gd keeps all of them

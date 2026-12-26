@@ -190,3 +190,86 @@ func echo_since(m: int, cap: int = 8) -> Array:
 	if total > out.size():
 		out.append({"severity": "note", "message": "+%d more engine error(s) in this window - see logs_read (editor) / game_logs (game)" % (total - out.size())})
 	return out
+
+
+# ---------------------------------------------------------------- errors of a playtest (1.18)
+
+static var _re_frame: RegEx = null
+static var _re_digits: RegEx = null
+
+
+## The errors (script, engine, push_error, shader; never a warning or a print) pushed after mark `m`, oldest first, for the
+## playtest assert no_errors and op=fuzz: [{severity, message, where, backtrace, signature}], at most 20. Left out are those
+## Beckett's own scripts raised (an expression that reads a missing node logs "Node not found" itself). Reads the ring from
+## its end, so a caller that asks every frame only pays for what is new.
+func errors_since(m: int) -> Array:
+	var fresh: Array = []
+	_mutex.lock()
+	var i := _ring.size() - 1
+	while i >= 0 and int(_ring[i]["seq"]) > m:
+		fresh.append(_ring[i])
+		i -= 1
+	_mutex.unlock()
+	fresh.reverse()
+	return errors_in(fresh)
+
+
+## The same, from entries of the ring (the `logs` command hands them to the editor's own run of a suite).
+static func errors_in(entries: Array) -> Array:
+	var out: Array = []
+	for e in entries:
+		if ["print", "stderr", "warning"].has(str(e["type"])):
+			continue
+		var at := place_of(e)
+		var sig := signature(e)
+		if str(at["file"]).begins_with("res://addons/beckett/"):
+			continue
+		var frames := Array(str(e.get("backtrace", "")).split("\n")).filter(func(l: String) -> bool: return not l.contains("(res://addons/beckett/"))
+		out.append({"severity": str(e["type"]), "message": str(e.get("rationale", "")).left(300), "signature": sig,
+			"where": "%s:%d in %s" % [at["file"], at["line"], at["function"]], "backtrace": "\n".join(PackedStringArray(frames)).left(600)})
+		if out.size() >= 20:
+			break
+	return out
+
+
+## Where an error came from: the first project script frame of its backtrace, else the place the engine names.
+static func place_of(e: Dictionary) -> Dictionary:
+	if _re_frame == null:
+		_re_frame = RegEx.create_from_string("\\[\\d+\\]\\s+(.+?)\\s+\\((res://[^)]+?):(\\d+)\\)")
+	var m := _re_frame.search(str(e.get("backtrace", "")))
+	if m != null:
+		return {"file": m.get_string(2), "line": m.get_string(3).to_int(), "function": m.get_string(1)}
+	return {"file": str(e.get("file", "")), "line": int(e.get("line", 0)), "function": str(e.get("function", ""))}
+
+
+## What makes two errors the same one: the kind, the text with every number as # (object ids, counts, positions), the script
+## and the function. No line number, so an edit further up in the file does not turn a known error into a new one.
+static func signature(e: Dictionary) -> String:
+	var at := place_of(e)
+	return "%s: %s @ %s %s" % [str(e.get("type", "")), _plain(str(e.get("rationale", "")).left(300)), at["file"], at["function"]]
+
+
+static func is_ignored(sig: String, ignore: Array) -> bool:
+	for t in ignore:
+		var text := _plain(str(t)).strip_edges()
+		if not text.is_empty() and _plain(sig).contains(text):
+			return true
+	return false
+
+
+## The playtest assert {type: no_errors, ignore: [texts]}: did the game log an error while the suite ran? `errors` is what
+## errors_since gave, `captured` whether this engine lets anyone listen (4.5+).
+static func judge(errors: Array, captured: bool, a: Dictionary) -> Dictionary:
+	if not captured:
+		return {"status": "skip", "detail": "no_errors skipped: this Godot cannot hand over a game's errors (it needs 4.5+)"}
+	var ignore: Array = a["ignore"] if a.get("ignore") is Array else ([a["ignore"]] if a.get("ignore") is String else [])
+	var bad := errors.filter(func(e: Dictionary) -> bool: return not is_ignored(str(e["signature"]), ignore))
+	if bad.is_empty():
+		return {"status": "pass", "detail": "no_errors: the game logged none%s" % ("" if errors.is_empty() else " but the %d it is told to ignore" % errors.size())}
+	return {"status": "fail", "detail": "no_errors: %s (%s)%s" % [bad[0]["message"], bad[0]["where"], "" if bad.size() == 1 else ", and %d more" % (bad.size() - 1)], "errors": bad.slice(0, 5)}
+
+
+static func _plain(s: String) -> String:
+	if _re_digits == null:
+		_re_digits = RegEx.create_from_string("\\d+")
+	return _re_digits.sub(s, "#", true)

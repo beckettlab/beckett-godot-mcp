@@ -58,6 +58,8 @@ const ReflectionTools := preload("res://addons/beckett/tools/reflection_tools.gd
 const SignalTools := preload("res://addons/beckett/tools/signal_tools.gd")
 const ResourceTools := preload("res://addons/beckett/tools/resource_tools.gd")
 const RunTools := preload("res://addons/beckett/tools/run_tools.gd")
+const ProjectTestTools := preload("res://addons/beckett/tools/project_test_tools.gd")
+const ProjectTestReport := preload("res://addons/beckett/core/project_test_report.gd")
 # Full-only modules: loaded dynamically so this suite ALSO runs on the Lite repo's CI,
 # where pack.ps1 physically trims them — their test groups then skip with a note.
 const _PLAYTEST_TOOLS_PATH := "res://addons/beckett/tools/playtest_tools.gd"
@@ -122,6 +124,8 @@ func _init() -> void:
 		_g("review_early_end", _t_review_early_end())
 		_g("review_batch_end_state", _t_review_batch_end_state())
 		_g("playtest_run_all", _t_playtest_run_all())
+		_g("playtest_fuzz_op", _t_playtest_fuzz_op())
+		_g("playtest_reach_op", _t_playtest_reach_op())
 		_g("playtest_break", _t_playtest_break())
 		_g("playtest_state_step", _t_playtest_state_step())
 		_g("export_generator", _t_export_generator())
@@ -136,6 +140,15 @@ func _init() -> void:
 		_g("perf_summary_runner", _t_perf_summary_runner())
 		_g("runner_verdicts", _t_runner_verdicts())
 		_g("runner_frame_exact", _t_runner_frame_exact())
+		_g("stand_ins", _t_stand_ins())
+		_g("headless_replay", _t_headless_replay())
+		_g("fresh_runs", _t_fresh_runs())
+		_g("fuzz_cuts", _t_fuzz_cuts())
+		_g("fuzz_end_to_end", _t_fuzz_end_to_end())
+		_g("goals", _t_goals())
+		_g("reach_cuts", await _t_reach_cuts())
+		_g("jobs_ended", await _t_jobs_ended())
+		_g("reach_end_to_end", _t_reach_end_to_end())
 	else:
 		print("[unit] runner perf group skipped (Lite build: runner trimmed)")
 	# The physics overlap oracle is a Full-only module (pack.ps1 trims it); quiet play is core and runs everywhere.
@@ -147,6 +160,7 @@ func _init() -> void:
 		_g("physics_overlap_runner", _t_physics_overlap_runner())
 	else:
 		print("[unit] physics overlap groups skipped (Lite build: module trimmed)")
+	_g("playtest_errors", _t_playtest_errors())
 	_g("review_logs_link", _t_review_logs_link())
 	_g("review_untrusted_replies", _t_review_untrusted_replies())
 	_g("review_break_reports", _t_review_break_reports())
@@ -183,6 +197,7 @@ func _init() -> void:
 	_g("invariants", _t_invariants())
 	_g("ui_do_status_inject", await _t_ui_do_status_inject())
 	_g("runtime_invariants_restart", _t_runtime_invariants_restart())
+	_g("runtime_no_editor", _t_runtime_no_editor())
 	if ResourceLoader.exists(_STEP_CLOCK_PATH):
 		_g("step_clock_pure", _t_step_clock_pure())
 		_g("step_clock_machine", _t_step_clock_machine())
@@ -262,6 +277,8 @@ func _init() -> void:
 	_g("resource_persist", _t_resource_persist())
 	_g("instance_edit_state", _t_instance_edit_state())
 	_g("rename_paths", _t_rename_paths())
+	_g("batch_one_switch", _t_batch_one_switch())
+	_g("scene_switch_frame_hold", _t_scene_switch_frame_hold())
 	_g("disk_readback", _t_disk_readback())
 	_g("writers_readback_errors", _t_writers_readback_errors())
 	_g("property_writes", _t_property_writes())
@@ -270,6 +287,11 @@ func _init() -> void:
 	_g("loaded_copy_refresh", _t_loaded_copy_refresh())
 	_g("hot_reload_heal", _t_hot_reload_heal())
 	_g("skipped_reload", _t_skipped_reload())
+	_g("change_journal", _t_change_journal())
+	_g("change_undo_chain", _t_change_undo_chain())
+	_g("change_undo_calls", _t_change_undo_calls())
+	_g("change_undo_users", _t_change_undo_users())
+	_g("change_hooks", _t_change_hooks())
 	_g("bool_flags", _t_bool_flags())
 	_g("engine_issues", _t_engine_issues())
 	_g("dotnet_check", _t_dotnet_check())
@@ -297,6 +319,9 @@ func _init() -> void:
 	_g("prompts_edition", _t_prompts_edition())
 	_g("lite_text_labels", _t_lite_text_labels())
 	_g("security_doc_labels", _t_security_doc_labels())
+	_g("project_tests_gut", _t_project_tests_gut())
+	_g("project_tests_gdunit", _t_project_tests_gdunit())
+	_g("project_tests_tool", _t_project_tests_tool())
 	print("")
 	print("[unit] %d groups ran to their end" % _groups)
 	if _fail > 0:
@@ -1621,6 +1646,24 @@ func _t_class_name_mask() -> bool:
 	return true
 
 
+## The child half of a warning check that hits a compile error on a busy machine: it answers, but not at once.
+func _slow_probe(port: int) -> void:
+	var peer := StreamPeerTCP.new()
+	peer.connect_to_host("127.0.0.1", port)
+	var until := Time.get_ticks_msec() + 5000
+	while peer.get_status() == StreamPeerTCP.STATUS_CONNECTING and Time.get_ticks_msec() < until:
+		peer.poll()
+		OS.delay_msec(2)
+	peer.put_var(["debug_enter", 1, [false, "Parser Error: x", true, 1]])
+	while peer.get_available_bytes() < 4 and Time.get_ticks_msec() < until:
+		peer.poll()
+		OS.delay_msec(2)
+	if peer.get_available_bytes() >= 4 and str(peer.get_var()[0]) == "get_stack_dump":
+		OS.delay_msec(600)
+		peer.put_var(["stack_dump", 1, [3, "res://a.gd", 13, "f"]])
+	OS.delay_msec(100)  # the reader ends at the answer, and it has to be out by then
+
+
 ## A copy compiled apart from its file is no fair stand-in for it in two cases, and validate_script, write_script and
 ## script_patch refused valid code in both (2026-10-08, 4.6.2): a script whose class_name is already registered and that
 ## types `self` as that class (the copy's class_name is renamed, so `self` is another class there), and a script with a
@@ -1681,6 +1724,22 @@ func _t_validate_as_file() -> bool:
 	var boom: Dictionary = W.collect("extends RefCounted\n\nstatic var boom: int = _explode()\n\n\nstatic func _explode() -> int:\n\tvar a := []\n\treturn a[3]\n", "")
 	var boom_lines: Array = (boom.get("errors", []) as Array).map(func(e): return int(e["line"]))
 	_ok(boom_lines.has(8), "a real child's break has its line too: the static initializer that throws, on line 8 (%s)" % str(boom.get("errors", boom.get("reason", ""))))
+	boom = W.collect("extends RefCounted\n\nstatic var boom: int = _explode()\n\n\nstatic func _explode() -> int:\n\tvar unused := 1\n\tvar a := []\n\treturn a[3]\n", "")
+	_ok((boom.get("warnings", []) as Array).any(func(w: Dictionary) -> bool: return str(w["code"]) == "UNUSED_VARIABLE" and int(w["line"]) == 7) and (boom.get("errors", []) as Array).any(func(e: Dictionary) -> bool: return int(e["line"]) == 9),
+		"...and nothing it had queued before the break is missing when the read ends at its answer (%s)" % str(boom))
+	# A busy macOS runner took longer than the 150 ms this answer had, and the refusal came without its line (first CI run of 1.18).
+	var srv := TCPServer.new()
+	var slow := Thread.new()
+	if srv.listen(0, "127.0.0.1") == OK:
+		slow.start(_slow_probe.bind(srv.get_local_port()))
+		for i in 2000:
+			if srv.is_connection_available():
+				break
+			OS.delay_msec(2)
+		var late: Dictionary = W._read(srv, OS.get_process_id(), "tok")
+		slow.wait_to_finish()
+		sh = W.shape(late["messages"], "res://a.gd")
+		_ok(late["ended"] == "break" and sh["errors"] == [{"line": 13, "message": "Parser Error: x"}], "a child that takes 600 ms to say where it broke is waited for (%s)" % str(sh["errors"]))
 
 	var lone = ScriptTools.new()
 	lone.as_file_probe = dir + "/no_such_probe.gd"
@@ -3754,8 +3813,7 @@ func _t_node_state_one_rule() -> bool:
 		pt.server = fs
 		old_pt = load(_PLAYTEST_TOOLS_PATH).new()
 		old_pt.server = old_fs
-		runner = load(_PLAYTEST_RUNNER_PATH).new()
-		runner._scene = game
+		runner = _runner_on(game)
 		T = load(_STANDALONE_PATH)
 		qa = load(_QA_TOOLS_PATH).new()
 		qa.server = fs
@@ -5034,7 +5092,7 @@ func _t_ci_matrix() -> bool:
 	# \r tolerated: a contributor cloning with core.autocrlf=true must not read as a broken matrix.
 	var row_re := RegEx.create_from_string("(?m)^[ \\t]*- os: (\\S+)[ \\t\\r]*\\n[ \\t]*godot: '([^']+)'")
 	var rows := row_re.search_all(yml)
-	_ok(rows.size() == 8, "matrix declares 8 lanes (got %d)" % rows.size())
+	_ok(rows.size() == 9, "matrix declares 9 lanes (got %d)" % rows.size())
 	# An unquoted "godot: 4.7" is a YAML float and interpolates as "4.7", silently
 	# fetching the wrong tag. The quotes are load-bearing, so assert none went missing.
 	_ok(RegEx.create_from_string("(?m)^[ \\t]*godot: [^'\"\\s]").search(yml) == null,
@@ -5497,6 +5555,13 @@ func _t_subprocess() -> bool:
 	var absent_text := str(absent[0]) if not absent.is_empty() else ""
 	_ok(absent_rc != 0 and S.not_started(absent_rc, absent_text, "beckett-no-such-program-zz"),
 		"a program that is not there reads as one that never ran on this OS (exit %d, %s)" % [absent_rc, ("'" + absent_text.strip_edges().left(70) + "'") if not absent_text.is_empty() else "no text"])
+
+	# The first CI run of 1.18: the copies of the game op=fuzz and op=reach play were started with OS.create_process, so all they print
+	# landed in the terminal of the editor on Linux and macOS. No Windows run can show that, so the source is asked.
+	var bare: Array = _addon_gd_files().filter(func(f: String) -> bool: return FileAccess.get_file_as_string(f).contains("OS.create_process("))
+	bare.sort()
+	_ok(bare == ["res://addons/beckett/core/jobs.gd", "res://addons/beckett/core/subprocess.gd"],
+		"every child is started through spawn_quiet, but for a build or an export on an engine that cannot hand over its output (jobs.gd): %s" % str(bare))
 
 	if OS.get_name() == "Windows" or not FileAccess.file_exists(S.SHELL):
 		print("  skip  the Linux and macOS runs of a quiet child need /bin/sh")
@@ -8569,7 +8634,8 @@ func _t_hot_reload_heal() -> bool:
 	base.source_code = v2
 	var e1 := base.reload(true)  # keep the nodes, as the editor's hot reload does
 	var e2 := child.reload(true)
-	_ok(e1 == OK and e2 == OK and a.get("patches") == null and c.get("patch_radius") == null, "control: Godot's own hot reload leaves the new exports null on the nodes (the bug)")
+	var empties := ProjectTools.reload_gives_empty()  # from 4.8 on
+	_ok(e1 == OK and e2 == OK and a.get("patches") == (0 if empties else null) and c.get("patch_radius") == (0.0 if empties else null), "control: Godot's own hot reload leaves the new exports null, or from 4.8 on empty, on the nodes (the bug): %s" % str(c.get("patch_radius")))
 	var note := ProjectTools.heal_new_members(base, before, {"Gen": a, "Gen2": b, "GenChild": c})
 	_ok(a.get("patches") == 0 and is_equal_approx(float(a.get("patch_radius")), 1.2) and c.get("patches") == 0, "the new exports hold the script's defaults, on a node running a subclass too")
 	var tags: Variant = a.get("tags")
@@ -8580,8 +8646,8 @@ func _t_hot_reload_heal() -> bool:
 		"...as its own copy: no node shares it with another node or with the script's default")
 	_ok(b.get("count") == 4 and c.get("extra") == 1, "a value set before the reload is never touched")
 	_ok(a.get("mesh_hint") == null, "an object export whose default is null stays null")
-	_ok(a.get("_seen") == null, "a variable that is not exported keeps the null the reload gave it (no default can be read for it)")
-	_ok(note.contains("hot reload") and note.contains("patches, patch_radius, tags") and note.contains("3 node(s)") and note.contains("Gen, Gen2, GenChild"),
+	_ok(a.get("_seen") == (0 if empties else null), "a variable that is not exported keeps what the reload gave it (no default can be read for it)")
+	_ok(note.contains("hot reload") and note.contains("patch_radius, tags") and note.contains("patches") == not empties and note.contains("3 node(s)") and note.contains("Gen, Gen2, GenChild"),
 		"the note names the exports it set and the nodes (%s)" % note.strip_edges().left(150))
 	_ok(note.contains("_seen") and not note.contains("_cache") and not note.contains("mesh_hint") and not note.contains("count"),
 		"...and the typed variable it could not set, but not an untyped one, an object export or an old variable")
@@ -8591,6 +8657,16 @@ func _t_hot_reload_heal() -> bool:
 	fresh.set("patches", 7)
 	_ok(ProjectTools.heal_new_members(base, before, {"Fresh": fresh}) == "" and fresh.get("patches") == 7, "a node built after the reload (every value set) is left as it is")
 	_ok(ProjectTools.heal_new_members(base, before, {}) == "", "a script no node runs: no note")
+	# What Godot 4.8 leaves, on every engine: nodes put in that state by hand
+	var no_tags: Array[String] = []
+	for n in [a, c]:
+		for row in [["patches", 0], ["patch_radius", 0.0], ["tags", no_tags.duplicate()], ["_seen", 0]]:
+			n.set(row[0], row[1])
+	note = ProjectTools.heal_new_members(base, before, {"Gen": a, "GenChild": c}, true)
+	_ok(is_equal_approx(a.get("patch_radius"), 1.2) and is_equal_approx(c.get("patch_radius"), 1.2) and a.get("tags") == ["grass"] and a.get("patches") == 0 and a.get("_seen") == 0,
+		"an export left at the empty value of its type (4.8) gets its default too")
+	_ok(note.contains("patch_radius, tags empty (0") and not note.contains("patches") and note.contains("_seen empty") and note.contains("they stay empty there") and note.contains("2 node(s)"),
+		"...and the note names what was empty, but not the export whose default is 0 (%s)" % note.strip_edges().left(110))
 	for n in [a, b, c, fresh]:
 		(n as Node).free()
 	_rm_tree(dir)
@@ -8800,6 +8876,622 @@ func _t_playtest_run_wiring() -> bool:
 	DirAccess.remove_absolute("%s/%s.report.json" % [dir, suite])
 	if made_dir:
 		DirAccess.remove_absolute(dir)
+	return true
+
+
+# ---------------------------------------------------------------- op=undo: what a session changed goes back (1.18)
+# core/change_journal.gd records, tools/change_undo.gd restores. What needs a real editor (open scenes, the Script Editor,
+# plugins, scene_saved) is in tests/live-undo.ps1.
+
+const Journal := preload("res://addons/beckett/core/change_journal.gd")
+const ChangeUndo := preload("res://addons/beckett/tools/change_undo.gd")
+const _UNDO_DIR := "user://beckett_unit_undo/"
+const _UNDO_RES := "res://zz_unit_undo/"
+
+
+## A record of its own for a group, empty: the one this project really has is not touched.
+func _journal_on() -> void:
+	_journal_off()
+	Journal.dir = _UNDO_DIR + "log/"
+
+
+func _journal_off() -> void:
+	_rm_tree(_UNDO_DIR.trim_suffix("/"))
+	_rm_tree(_UNDO_RES.trim_suffix("/"))
+	Journal.dir = ""
+	_journal_restart()
+
+
+## What an editor restart leaves of it: the files.
+func _journal_restart() -> void:
+	Journal._read = ""
+	Journal._recs = []
+	Journal._gone = {}
+	Journal._bytes = 0
+
+
+func _wb(path: String, bytes: PackedByteArray) -> void:
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_buffer(bytes)
+	f.close()
+
+
+## One call that writes `text` to `path`, null = one that deletes it. The number it got.
+func _undo_write(path: String, text: Variant, who: String = "aaaaaaaa") -> int:
+	Journal.begin("write_file", who)
+	Journal.before(path)
+	if text == null:
+		DirAccess.remove_absolute(path)
+	else:
+		_wf(path, text)
+	Journal.end()
+	return Journal.records().back()["n"]
+
+
+func _t_change_journal() -> bool:
+	print("[unit] 1.18 op=undo: the record keeps what a file held, and outlives a restart")
+	_journal_on()
+	var blob := PackedByteArray()
+	for i in 5000:
+		blob.append(i * 7 % 256)
+	for old in [PackedByteArray(), PackedByteArray([0]), blob]:
+		_wb(_UNDO_DIR + "a.bin", old)
+		_undo_write(_UNDO_DIR + "a.bin", "new")
+		var r: Dictionary = Journal.records().back()
+		_ok(r["was"] == Journal._sha(old) and r["now"] == "new".sha256_text() and Journal.kept(r["was"]) == old, "a file of %d bytes is kept byte for byte" % old.size())
+	var count := Journal.records().size()
+	Journal.begin("write_file", "aaaaaaaa", "Some\nClient")
+	Journal.before(_UNDO_DIR + "x/y/new.txt")
+	_wf(_UNDO_DIR + "x/y/new.txt", "one")
+	Journal.wrote(_UNDO_DIR + "x/y/new.txt")
+	_wf(_UNDO_DIR + "x/y/new.txt", "two")
+	Journal.before(_UNDO_DIR + "a.bin")  # and does not write it after all
+	Journal.end()
+	var made: Dictionary = Journal.records().back()
+	_ok(Journal.records().size() == count + 1 and made["was"] == "" and made["now"] == "two".sha256_text() and made["dir"] == _UNDO_DIR + "x",
+		"two writes in one call are one record: no file before, what it holds now, and the topmost folder that was made")
+	_ok(made["n"] == 4 and made["s"] == "aaaaaaaa" and not str(made["by"]).contains("\n"), "...with the call's number, session and client (%s)" % made["by"])
+	Journal.begin("write_file", "aaaaaaaa")
+	Journal.before(_UNDO_DIR + "a.bin")
+	Journal.end()
+	_ok(Journal.records().size() == count + 1 and _undo_write(_UNDO_DIR + "a.bin", "newer") == 5, "a call that changes nothing leaves no record and takes no number")
+
+	# Whose files these are not, and one file by two names.
+	Journal.begin("write_file", "aaaaaaaa")
+	var followed: Array = ["res://.beckett/token", "res://.Beckett/Port", _UNDO_DIR + "log/log.jsonl", "C:/Windows/win.ini", "/etc/hosts"].filter(func(p: String) -> bool: return not Journal._key(p).is_empty())
+	_ok(followed.is_empty(), "Beckett's private files, the record itself and paths outside the project are never recorded%s" % ("" if followed.is_empty() else ": " + str(followed)))
+	_ok(Journal._key(ProjectSettings.globalize_path("res://tests/unit_tests.gd")) == "res://tests/unit_tests.gd" and Journal._key("res://a/./b.gd") == "res://a/b.gd", "an absolute path inside the project is the same file as its res:// one")
+	Journal.end()
+
+	# Settings, before and after a restart. An input action holds objects, and those are never read back from a file.
+	var setting := "setting:beckett_unit/undo"
+	var event := InputEventKey.new()
+	for v in [5, Vector2(1, 2), {"events": [event]}, "text"]:
+		Journal.begin("set_project_setting", "aaaaaaaa")
+		Journal.before_value(setting)
+		ProjectSettings.set_setting("beckett_unit/undo", v)
+		Journal.end()
+	ProjectSettings.set_setting("beckett_unit/undo", null)
+	var values: Array = Journal.records().filter(func(r: Dictionary) -> bool: return r["key"] == setting)
+	_ok(values.size() == 4 and values[0]["was"] == "" and Journal.old_value(values[0]) == {"value": null} and Journal.old_value(values[1]) == {"value": 5}
+		and Journal.old_value(values[2]) == {"value": Vector2(1, 2)} and Journal.old_value(values[3])["value"]["events"][0] == event, "a setting's old value is on record, objects too while the editor runs")
+	var lines := Journal.records().map(Journal._line)
+	_journal_restart()
+	_ok(Journal.records().map(Journal._line) == lines and lines.size() == count + 6, "after a restart every record is there again (%d)" % lines.size())
+	values = Journal.records().filter(func(r: Dictionary) -> bool: return r["key"] == setting)
+	_ok(Journal.old_value(values[1]) == {"value": 5} and Journal.old_value(values[2]) == {"value": Vector2(1, 2)} and Journal.old_value(values[3]).is_empty(), "...values as well, except one with objects in it")
+
+	# The editor died in the middle of a line.
+	var log_file := Journal.dir + "log.jsonl"
+	var f := FileAccess.open(log_file, FileAccess.READ_WRITE)
+	f.seek_end()
+	f.store_string("{\"n\": 99, \"key\": \"res://ha")
+	f.close()
+	_journal_restart()
+	var n := _undo_write(_UNDO_DIR + "a.bin", "after the crash")
+	_journal_restart()
+	_ok(Journal.records().size() == lines.size() + 1 and Journal.records().back()["n"] == n and n == lines.size() + 1, "half a last line costs that line only")
+
+	# The log is a file of the project: a cloned one may hold anything.
+	var good := {"n": 1, "t": int(Time.get_unix_time_from_system()), "s": "aaaaaaaa", "by": "", "tool": "write_file", "key": "res://%s/a.txt" % "a long name ".repeat(20), "was": "", "now": "x"}
+	var bad := ["[]", "nonsense", "null", "{\"gone\": \"x\"}", "{\"gone\": 2e15, \"s\": \"x\"}"]
+	for with in [{"n": "1"}, {"n": 0}, {"n": -4}, {"n": 1e300}, {"t": null}, {"s": 5}, {"was": 5}, {"now": null}, {"key": "C:/Windows/win.ini"}, {"key": "res://.beckett/token"}, {"key": "res://a\nb.txt"},
+			{"tool": "write_file\n#9 lies"}, {"undid": "x"}, {"holds": {}}, {"keeps": 1}, {"steps": 1}, {"size": "big"}, {"saved": "x"}, {"edit": true}, {"key": "setting:a/b"}, {"key": "setting:a/b", "disk": 5}]:
+		var line: Dictionary = good.duplicate()
+		line.merge(with, true)
+		bad.append(JSON.stringify(line))
+	_journal_on()
+	_wf(Journal.dir + "log.jsonl", "\n".join(bad) + "\n" + JSON.stringify(good) + "\n")
+	_ok(Journal.records().size() == 1 and Journal.records()[0]["key"] == good["key"] and Journal.records()[0]["n"] is int and Journal._last == 1, "of %d crafted lines none is taken for a record or moves the numbers, and the good one after them, with a path of %d characters, is one" % [bad.size(), str(good["key"]).length()])
+	_journal_on()
+	_wf(Journal.dir + "log.jsonl", "{\"gone\": 1000000000000, \"s\": \"x\"}\n")
+	n = _undo_write(_UNDO_DIR + "a.bin", "after the highest number")
+	_undo_write(_UNDO_DIR + "a.bin", "and once more")
+	_journal_restart()
+	_ok(Journal.records().size() == 2 and Journal.records()[0]["n"] == n and n > 1000000000000, "a line with the highest number there is does not end the record: the changes after it are still there after a restart")
+
+	# Old and large records go, with the content nothing else needs.
+	var now := int(Time.get_unix_time_from_system())
+	_journal_on()
+	_wf(_UNDO_DIR + "p.txt", "first")
+	var first := _undo_write(_UNDO_DIR + "p.txt", "second", "bbbbbbbb")
+	_undo_write(_UNDO_DIR + "p.txt", "third")
+	Journal._recs[0]["t"] = now - (Journal.MAX_DAYS + 1) * 86400
+	Journal._prune()
+	var sizes := Journal.records().size()
+	_journal_restart()
+	_ok(sizes == 1 and Journal.records().size() == 1 and Journal.gone("bbbbbbbb") == first and Journal.gone("all") == first and Journal.gone("aaaaaaaa") == 0
+		and Journal.kept("first".sha256_text()) == null and Journal.kept("second".sha256_text()) != null, "a change older than %d days goes, with its content, and the record says whose it was" % Journal.MAX_DAYS)
+	_ok(_undo_write(_UNDO_DIR + "p.txt", "fourth") == 3, "...and no number is given out twice")
+	_journal_on()
+	var big := PackedStringArray()
+	for i in 4:
+		var line: Dictionary = good.duplicate()
+		line.merge({"n": i + 1, "was": str(i).sha256_text(), "now": str(i + 1).sha256_text(), "size": Journal.MAX_BYTES * 2 / 5}, true)
+		big.append(JSON.stringify(line))
+	_wf(Journal.dir + "log.jsonl", "\n".join(big) + "\n")
+	_ok(Journal.records().map(func(r: Dictionary) -> int: return r["n"]) == [3, 4] and Journal.gone("all") == 2, "past %d MB the oldest go first" % (Journal.MAX_BYTES / 1048576))
+
+	# A cloned project can have anything under the name the content is kept by, a link out of the project included.
+	_journal_on()
+	var out := _os_temp_dir() + "/beckett_unit_undo_out"
+	var sha := "keep me".sha256_text()
+	var kept: Array = []
+	for lies in ["garbage", "folder link", "file link"]:
+		_wf(out + "/theirs.txt", "theirs")
+		_wf(_UNDO_DIR + "keep.txt", "keep me")
+		DirAccess.remove_absolute(Journal.dir + "files/" + sha)
+		if lies == "garbage":
+			_wf(Journal.dir + "files/" + sha, "something else")
+		elif not _make_link(out if lies == "folder link" else out + "/theirs.txt", Journal.dir + "files/" + sha, lies == "folder link"):
+			print("  (no %s on this machine)" % lies)
+			continue
+		_undo_write(_UNDO_DIR + "keep.txt", "new")
+		kept.append(Journal.kept(sha) == "keep me".to_utf8_buffer() and _rf(out + "/theirs.txt") == "theirs")
+	_ok(kept.size() >= 2 and not kept.has(false), "what a file held is kept although something else lies under that name, and nothing is written through a link (%d of 3 tried)" % kept.size())
+	_rm_tree(out)
+
+	# Work that ends after its call (playtest op=fuzz) goes on that caller's record.
+	Journal.begin("playtest", "cccccccc", "unit")
+	var who := Journal.caller()
+	Journal.end()
+	Journal.under(who, func() -> void:
+		Journal.before(_UNDO_DIR + "found.json")
+		_wf(_UNDO_DIR + "found.json", "{}"))
+	var found: Dictionary = Journal.records().back()
+	_ok(found["tool"] == "playtest" and found["s"] == "cccccccc" and found["by"] == "unit" and found["key"] == _UNDO_DIR + "found.json", "work that goes on after its call is recorded as that caller's")
+
+	# In what an open scene differs from its file. A step back below the save and a new edit end on the number of the save.
+	var h := UndoRedo.new()
+	var node := Node.new()
+	node.name = "Node"
+	var edit := func(text: String) -> void:
+		h.create_action(text)
+		h.add_do_property(node, "name", text)
+		h.add_undo_property(node, "name", node.name)
+		h.commit_action()
+	var differs := func() -> Array: return Journal.unsaved("res://zz.tscn", h)
+	edit.call("MCP x #1")
+	edit.call("Move by hand")
+	var diffs: Array = [differs.call()]
+	Journal._saved_at("res://zz.tscn", h, h.get_version())
+	diffs.append(differs.call())
+	h.undo()
+	diffs.append(differs.call())
+	h.undo()
+	diffs.append(differs.call())
+	h.redo()
+	edit.call("MCP x #2")
+	_ok(diffs == [[1, 0], [], [0], [1, 0]] and h.get_version() == Journal.tab("res://zz.tscn", h)["saved"] + 1 and differs.call() == [0, 2], "an open scene: its unsaved edits, nothing after a save, and after a step back what only the file has: %s" % str(diffs + [differs.call()]))
+	h.undo()
+	h.undo()
+	edit.call("Move by hand")
+	diffs = [differs.call()]
+	h.clear_history()
+	diffs.append(differs.call())
+	Journal._saved_at("res://zz.tscn", h, h.get_version())
+	diffs.append(differs.call())
+	_ok(diffs == [[0, 1, 0], [0, 1, 0], []], "...an edit made after steps back does not hide what they took away, and neither does a cleared history: %s" % str(diffs))
+	h.clear_history()
+	diffs = [differs.call()]
+	edit.call("MCP x #3")
+	diffs.append(differs.call())
+	h.clear_history()
+	diffs.append(differs.call())
+	_ok(diffs == [[], [3], [0]], "...and a history that is cleared (up to 4.7 the editor does it to all of them when a tab of the Shader Editor is closed) leaves a saved scene a saved one, and an edited one edited: %s" % str(diffs))
+	h.clear_history()
+	Journal._saved_at("res://zz.tscn", h, h.get_version())
+
+	# A person saves an open scene that has an edit of Beckett's in it.
+	Journal.begin("create_node", "aaaaaaaa")
+	Journal._call["edits"]["res://zz.tscn"] = "what it held"
+	var by := Journal.number()
+	Journal.end()
+	edit.call("MCP x #%d" % by)
+	edit.call("Move by hand")
+	edit.call("MCP y #%d" % by)
+	var before := Journal.records().size()
+	Journal._saved_by_hand("res://zz.tscn", h)
+	_journal_restart()
+	var e: Dictionary = Journal.records().back()
+	_ok(Journal.records().size() == before and e["n"] == by and e["saved"] == by and e["now"] == "" and e["disk"] == "what it held", "an edit that a person saves is known as saved, also after a restart: %s" % str(e))
+	h.free()
+	node.free()
+	Journal._tabs = {}
+
+	# Setting a project setting makes the editor write all of project.godot from what it holds.
+	var text := _rf("res://project.godot")
+	ProjectSettings.set_setting("beckett_unit/undo", 5)
+	var features: Variant = ProjectSettings.get_setting("application/config/features")
+	ProjectSettings.set_setting("application/config/features", PackedStringArray(["4.0"]))  # as another engine's file has it
+	var unread := [Journal.unread(text), Journal.unread(text, true)]
+	ProjectSettings.set_setting("application/config/features", features)
+	for added in ["undo=5", "undo=6", "undo=5\nother=1"]:
+		unread.append(Journal.unread("%s\n[beckett_unit]\n\n%s\n" % [text, added], true))
+	unread.append(Journal.unread(text, true, {"beckett_unit/undo": ""}))
+	unread.append(Journal.unread(text + "\n[beckett_unit]\n\nundo=6\n", true, {"beckett_unit/undo": "6"}))
+	ProjectSettings.set_setting("beckett_unit/undo", null)
+	_ok(unread == ["", "beckett_unit/undo", "", "beckett_unit/undo", "beckett_unit/other", "", ""], "a line somebody changed in project.godot, added to it or took out of it, and the editor has not read, is found, unless it says what the undo sets: %s" % str(unread))
+
+	_ok(Journal.step_number("MCP create_node Sprite2D #12") == 12 and [Journal.step_number("Move Box"), Journal.step_number("Move #3"), Journal.step_number("MCP rename_node"), Journal.step_number("MCP x #y"), Journal.step_number(" #4")] == [0, 0, 0, 0, 0],
+		"an undo step says which change made it, and one made by hand never does")
+	_journal_off()
+	Journal.on_scene_saved("res://zz.tscn")
+	_ok(Journal.step("MCP create_node Node") == "MCP create_node Node" and Journal.records().is_empty() and Journal._tabs.is_empty(), "with no server running nothing is recorded")
+	return true
+
+
+## One record of res://a, as the planner reads it.
+func _undo_rec(n: int, was: String, now: String, more: Dictionary = {}) -> Dictionary:
+	var r := {"n": n, "s": "s", "by": "", "tool": "t", "t": 1, "key": "res://a", "was": was, "now": now}
+	r.merge(more, true)
+	return r
+
+
+## Where the file ends up when `picked` go back, the changes that are taken back for it, and what stopped it.
+func _undo_chain(recs: Array, cur: String, picked: Array, from: int = 0) -> String:
+	var set := {}
+	for n in picked:
+		set[n] = true
+	var c := ChangeUndo.chain(recs, cur, set, from)
+	return "%s %s %s" % [c["to"], c["back"].map(func(r: Dictionary) -> int: return r["n"]), c["why"]]
+
+
+func _t_change_undo_chain() -> bool:
+	print("[unit] 1.18 op=undo: how far back a file can go")
+	var two := [_undo_rec(1, "A", "B"), _undo_rec(2, "B", "C")]
+	_ok(_undo_chain(two, "C", [1, 2]) == "A [2, 1] " and _undo_chain(two, "C", [2]) == "B [2] ", "all of it, or from a change on")
+	_ok(_undo_chain(two, "C", [1]) == "C [] change #2, which stays, came later", "not below a change that stays")
+	_ok(_undo_chain(two, "H", [1, 2]) == "H [] it was changed after change #2, and not by Beckett", "a file somebody changed since is left alone")
+	_ok(_undo_chain([two[0], _undo_rec(2, "H", "C")], "C", [1, 2]) == "H [2] it was changed after change #1, and not by Beckett", "...and one changed in between goes back to what that somebody left")
+	_ok(_undo_chain(two, "A", [1, 2]) == "A [] ", "a file that is back already needs nothing")
+	_ok(_undo_chain([_undo_rec(3, "A", "B", {"holds": [1, 2]})], "B", [2, 3]) == "B [] change #3 also saved change #1, which stays"
+		and _undo_chain([_undo_rec(3, "A", "B", {"holds": [1, 2]})], "B", [1, 2, 3]) == "A [3] ", "a save goes back when every edit in it does")
+	_ok(_undo_chain([_undo_rec(3, "A", "B", {"holds": [1], "by_hand": true})], "B", [1, 3]) == "B [] change #3 saved it together with edits made by hand", "...and not when it holds edits made by hand")
+
+	_ok(_undo_chain([_undo_rec(3, "A", "B", {"holds": [], "as": true})], "B", [3]) == "B [] change #3 saved a scene with edits made by hand under this name", "...nor when a scene with such edits was saved over it")
+
+	# Undoing an undo. #2 took #1 back, #3 took #2 back.
+	var undone := [_undo_rec(1, "A", "B"), _undo_rec(2, "B", "A", {"undid": [1]})]
+	var redone := undone + [_undo_rec(3, "A", "B", {"undid": [2]})]
+	_ok(_undo_chain(undone, "A", [1, 2]) == "A [] " and _undo_chain(undone, "A", [2], 2) == "B [2] ", "the whole session once more changes nothing, the undo alone brings its changes back")
+	_ok(_undo_chain(redone, "B", [1, 2, 3]) == "A [1] " and _undo_chain(redone, "B", [3], 3) == "A [3] " and _undo_chain(redone, "B", [2, 3], 2) == "B [] ", "...and that can be taken back again")
+	_ok(_undo_chain(undone + [_undo_rec(3, "A", "C")], "C", [1, 3]) == "A [3] " and _undo_chain(undone, "A", [2]) == "A [] ", "an undo by another session, or of another one's changes, and what it took back are nobody's business any more")
+
+	# #4 stepped #2 back and saved the scene again: of what #3 had saved, #1 stays in the file.
+	var part := func(more: Dictionary = {}, was: String = "B") -> Array:
+		return [_undo_rec(3, "A", "B", {"holds": [1, 2]}.merged(more)), _undo_rec(4, was, "C", {"undid": [3], "keeps": [1]})]
+	_ok(_undo_chain(part.call(), "C", [2, 3, 4], 2) == "C [] " and _undo_chain(part.call(), "C", [1, 2, 3, 4]) == "A [4] " and _undo_chain(part.call(), "C", [4], 4) == "B [4] ", "what an undo left in a scene file goes with the whole session, and not before")
+	_ok(_undo_chain(part.call(), "C", [1]) == "A [4] " and _undo_chain(part.call(), "C", [2]) == "C [] ", "...and with the session whose edit it is, when another one made that undo")
+	_ok(_undo_chain(part.call() + [_undo_rec(6, "C", "D", {"holds": [5]})], "D", [1, 2, 3, 4, 5, 6]) == "A [6, 4] " and _undo_chain(part.call() + [_undo_rec(5, "C", "A", {"undid": [4, 3]})], "A", [1, 2, 3, 4, 5]) == "A [] ", "...also from under a later save, and once")
+	_ok(_undo_chain(part.call({"by_hand": true}), "C", [1, 2, 3, 4]) == "C [] change #4 saved it together with edits made by hand" and _undo_chain(part.call({}, "H"), "C", [1, 2, 3, 4]) == "C [] change #4 saved it together with edits made by hand"
+		and _undo_chain(part.call().slice(1), "C", [1, 2, 3, 4]) == "? [4] ", "...but not when work by hand is in there, and not without what the file held before")
+	var asked: Array = []
+	Journal._call = {"undid": {}, "files": {}, "values": {}}
+	ChangeUndo._write_next("res://a", ChangeUndo.chain(part.call(), "C", {1: true, 2: true, 3: true, 4: true}))
+	asked = Journal._call["undid"]["res://a"]["undid"]
+	Journal._call = {}
+	_ok(asked == [4, 3], "...and takes back both the undo and what that one took back: %s" % str(asked))
+
+	# Is an edit, #2, made when the file held "A", in the file where the chain leads?
+	var saved := _undo_rec(3, "A", "B", {"holds": [2]})
+	var still := func(recs: Array, to: String, last: int, more: Dictionary = {}) -> String:
+		var why: String = ChangeUndo._still_in({"n": 2, "key": "res://a.tscn", "edit": true, "disk": "A"}.merged(more, true), recs, {"to": to, "back": [{"n": last}]})
+		return "maybe" if why.contains("may be in it") else why.get_slice(",", 0)
+	var later := func(was: String) -> Dictionary: return _undo_rec(9, was, "Z", {"holds": [8]})
+	_ok([still.call([saved], "A", 3), still.call([saved], "X", 1), still.call([saved, later.call("B")], "B", 9)] == ["", "", "change #3"], "an edit goes with the save it is in, or stays with it")
+	_ok([still.call([later.call("H")], "H", 9), still.call([later.call("H")], "H", 9, {"now": "H", "saved": 2}), still.call([later.call("H")], "H", 9, {"key": "res://a.tres"})] == ["", "maybe", "maybe"],
+		"one that nobody saved is in no file, one that a person saved may be, and of a resource file nobody can tell")
+	var by_a_person := {"now": "H", "saved": 2}
+	var put_back := [_undo_rec(3, "H", "J"), _undo_rec(4, "J", "H", {"undid": [3]}), _undo_rec(5, "A", "H"), _undo_rec(6, "H", "J"), later.call("J")]
+	_ok([still.call([saved, _undo_rec(4, "A", "C"), later.call("H")], "H", 9), still.call(put_back.slice(0, 2) + [later.call("H")], "H", 9, by_a_person), still.call(put_back, "J", 9, by_a_person)] == ["", "maybe", ""], "...and none is in a file that was put back to before the edit since")
+	var stepped := _undo_rec(4, "B", "C", {"undid": [3], "steps": [2], "keeps": [1]})
+	_ok([still.call([saved, stepped, later.call("H")], "H", 9), still.call([saved, stepped, _undo_rec(5, "C", "A", {"undid": [4, 3]}), later.call("H")], "H", 9)] == ["", ""], "one that an undo stepped back is in no later file, also when that undo goes with the rest")
+	var there_again := [saved, _undo_rec(4, "B", "D", {"undid": [3]}), _undo_rec(5, "D", "B", {"undid": [4]}), later.call("B")]
+	_ok([still.call(there_again.slice(0, 2) + [later.call("D")], "D", 9), still.call(there_again, "B", 9)] == ["", "change #3"], "...nor one whose save was undone, until that is undone")
+
+	# What an undo took back can be too old to be on record. It goes with the undo, unless from= starts at the undo.
+	var gone_was: Dictionary = Journal._gone
+	Journal._gone = {"all": 1, "s": 1}
+	var late := [undone[1], _undo_rec(3, "A", "C")]
+	_ok(ChangeUndo._pick(late, {"session": "s"})["changes"].keys() == [2, 3] and _undo_chain(late, "C", [2, 3]) == "A [3] ", "the whole session goes back to where an old undo left it, not to what that undo took away")
+	_ok(ChangeUndo._pick(late, {"session": "s", "from": 2})["from"] == 2 and _undo_chain(late, "C", [2, 3], 2) == "B [3, 2] ", "...and from= that undo goes on past it")
+	_ok(ChangeUndo._pick([_undo_rec(3, "A", "B", {"holds": [1, 2]})], {"session": "s"})["changes"].keys() == [3, 1], "an edit too old to be on record goes with the save that holds it")
+	Journal._gone = gone_was
+	return true
+
+
+## An MCP server with the tools op=undo is about, and one more that sets a project setting (set_project_setting saves
+## project.godot, which a test must not).
+func _undo_server() -> Object:
+	var s = MCPServer.new()
+	s.registry = Registry.new()
+	var modules: Array = []
+	for m in ["batch", "project", "script", "resource"]:
+		modules.append(load("res://addons/beckett/tools/%s_tools.gd" % m).new())
+		modules.back().server = s
+		modules.back()._register(s.registry)
+	s.set_meta("modules", modules)
+	s.registry.register({"name": "z_set", "description": "d", "handler": func(args: Dictionary) -> Dictionary:
+		Journal.before_value("setting:beckett_unit/undo")
+		ProjectSettings.set_setting("beckett_unit/undo", args["value"])
+		return {"text": "set"}})
+	return s
+
+
+## batch_execute with two open scenes, each with a history of its own; a step of the batch brings one to the front.
+class _TwoScenes extends "res://addons/beckett/tools/batch_tools.gd":
+	var front: UndoRedo
+
+	func _scene_undo() -> UndoRedo:
+		return front
+
+
+## One tools/call over HTTP as the client `sid`: the error's text, or the structured result, or the text.
+func _undo_call(s, sid: String, tool: String, args: Dictionary) -> Variant:
+	var res := _http_req(s, "POST", {"mcp-session-id": sid}, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+	var result: Dictionary = JSON.parse_string(str(res["body"]))["result"]
+	return result["structuredContent"] if result.has("structuredContent") else str(result["content"][0]["text"])
+
+
+func _t_change_undo_calls() -> bool:
+	print("[unit] 1.18 op=undo: from the calls that changed files to the files as they were")
+	_journal_on()
+	var s = _undo_server()
+	var d := _UNDO_DIR
+	var r := _UNDO_RES
+	_wf(d + "a.txt", "a as it was")
+	_wf(d + "theirs.txt", "theirs as it was")
+	_wf(r + "player.gd", "extends Node\n\nfunc speed() -> int:\n\treturn 1\n")
+	var player := _rf(r + "player.gd")
+	_undo_call(s, "one", "write_file", {"path": d + "a.txt", "content": "a by Beckett"})
+	_undo_call(s, "one", "write_file", {"path": d + "theirs.txt", "content": "theirs by Beckett"})
+	_undo_call(s, "one", "write_file", {"path": d + "made/deep/b.txt", "content": "b"})
+	_undo_call(s, "one", "script_patch", {"path": r + "player.gd", "edits": [{"find": "return 1", "replace": "return 2"}]})
+	_undo_call(s, "one", "write_script", {"path": r + "enemy.gd", "content": "extends Node\n"})
+	_undo_call(s, "one", "create_resource", {"class": "Gradient", "path": r + "g.tres"})
+	_undo_call(s, "one", "z_set", {"value": 7})
+	_undo_call(s, "two", "write_file", {"path": d + "two.txt", "content": "two"})
+	_ok(FileAccess.file_exists(r + "g.tres") and _rf(r + "player.gd").contains("return 2") and Journal.records().size() == 8, "seven changes by one client and one by another are on record")
+
+	var dry: Dictionary = _undo_call(s, "one", "batch_execute", {"op": "undo", "dry_run": true})
+	var restore: Array = dry["restore"]
+	var delete: Array = dry["delete"]
+	restore.sort()
+	delete.sort()
+	_ok(dry["dry_run"] == true and dry["changes"].size() == 7 and restore == [r + "player.gd", d + "a.txt", d + "theirs.txt"] and delete == [r + "enemy.gd", r + "g.tres", d + "made/deep/b.txt"]
+		and dry["settings"] == ["setting:beckett_unit/undo"] and not dry.has("left"), "dry_run names what goes back, what goes, and nothing that stays: %s" % JSON.stringify(dry["changes"]))
+	_ok(dry["other_sessions"].size() == 1 and dry["other_sessions"][0]["changes"] == 1.0 and dry["other_sessions"][0]["session"] == MCPServer.session_key("two"), "...and that another session has a change on record")
+	_ok(_rf(d + "a.txt") == "a by Beckett" and FileAccess.file_exists(r + "enemy.gd") and ProjectSettings.get_setting("beckett_unit/undo") == 7, "dry_run changed nothing")
+
+	_wf(d + "theirs.txt", "theirs by hand")
+	_wf(d + "made/own.txt", "a file of theirs in a folder Beckett made")
+	var u: Dictionary = _undo_call(s, "one", "batch_execute", {"op": "undo"})
+	_ok(_rf(d + "a.txt") == "a as it was" and _rf(r + "player.gd") == player and not FileAccess.file_exists(r + "enemy.gd") and not FileAccess.file_exists(r + "g.tres") and not ProjectSettings.has_setting("beckett_unit/undo"),
+		"op=undo puts back the files and the setting, and removes what was made")
+	_ok(_rf(d + "theirs.txt") == "theirs by hand" and u["left"] == {d + "theirs.txt": "it was changed after change #2, and not by Beckett"}, "a file changed by hand since stays, and is named: %s" % JSON.stringify(u.get("left")))
+	_ok(not DirAccess.dir_exists_absolute(d + "made/deep") and FileAccess.file_exists(d + "made/own.txt"), "a folder Beckett made goes when it is empty, and stays when it is not")
+	_ok(_rf(d + "two.txt") == "two", "the other session's file stays")
+	_ok(u["note"].contains("This undo is change #9"), "the reply says how to take the undo back: %s" % u["note"])
+	var again: Dictionary = _undo_call(s, "one", "batch_execute", {"op": "undo"})
+	_ok(again["note"].begins_with("Nothing can be taken back.") and again["left"].size() == 1 and not again.has("changes") and Journal.records().back()["n"] == 9, "a second one finds only the file that stays, and is no change: %s" % again["note"])
+	_undo_call(s, "one", "batch_execute", {"op": "undo", "from": 9})
+	_ok(_rf(d + "a.txt") == "a by Beckett" and _rf(d + "made/deep/b.txt") == "b" and _rf(r + "player.gd").contains("return 2") and ProjectSettings.get_setting("beckett_unit/undo") == 7, "from= the undo's own number brings everything back")
+	_undo_call(s, "one", "batch_execute", {"op": "undo", "from": 4})
+	_ok(_rf(d + "a.txt") == "a by Beckett" and _rf(d + "made/deep/b.txt") == "b" and _rf(r + "player.gd") == player and not FileAccess.file_exists(r + "g.tres"), "from=4 takes back change 4 and the later ones only")
+
+	# Who may ask for what.
+	var say := func(args: Dictionary) -> String: return str(_undo_call(s, "one", "batch_execute", args))
+	_ok(say.call({"op": "undo", "from": 8}).contains("change #8 was made by session %s, not by this one" % MCPServer.session_key("two")), "another session's change is not taken for one's own")
+	_ok(say.call({"op": "undo", "from": 77}).contains("no change #77") and say.call({"op": "undo", "session": "x\ny"}).contains("no session 'x"), "a number or a session that is not there is an error")
+	_ok(say.call({"op": "undo", "from": -1}).contains("no change #-1") and say.call({"op": "undo", "dryRun": true}).contains("does not take dryRun") and say.call({"op": "undo", "path": d + "a.txt"}).contains("does not take path")
+		and say.call({"op": "undo", "steps": [{"tool": "z_set"}]}).contains("does not take steps") and _rf(d + "a.txt") == "a by Beckett", "what it does not know could mean less than everything, so then it takes nothing back")
+	_ok(say.call({"op": "redo"}).contains("op must be run or undo") and say.call({"dry_run": true, "steps": [{"tool": "z_set", "args": {"value": 1}}]}).contains("Nothing was run") and ProjectSettings.get_setting("beckett_unit/undo", null) == null,
+		"an unknown op, and a dry run of a batch, run nothing")
+	_ok(say.call({"steps": [{"tool": "batch_execute", "args": {"op": "undo"}}]}).contains("cannot be a step of a batch"), "op=undo is no step of a batch")
+	var batch := _TwoScenes.new()
+	batch.server = s
+	var scenes := {"a": [UndoRedo.new(), Node.new()], "b": [UndoRedo.new(), Node.new()]}
+	for name in scenes:
+		scenes[name][1].scene_file_path = "res://%s.tscn" % name
+	# As the real tools do it: `to` puts another scene in front, `edit` is an undo step in the one in front.
+	s.registry.register({"name": "z_scene", "description": "d", "handler": func(args: Dictionary) -> Dictionary:
+		if args.has("to"):
+			batch.front = scenes[args["to"]][0]
+			Reflect.scene_root_override = scenes[args["to"]][1]
+		if args.has("edit"):
+			batch.front.create_action(Journal.step("MCP edit"))
+			batch.front.commit_action()
+		return {"text": "done"}})
+	var fails := func(steps: Array) -> Array:
+		batch.front = scenes["a"][0]
+		Reflect.scene_root_override = scenes["a"][1]
+		Journal.begin("batch_execute", "one")
+		var out: Dictionary = batch._run({"steps": steps.map(func(args: Dictionary) -> Dictionary: return {"tool": "z_scene", "args": args}) + [{"tool": "z_none"}]})["json"]
+		Journal.end()
+		return [out["rolled_back"], out["note"].contains("The edited scene is now res://b.tscn"), scenes["a"][0].get_version(), scenes["b"][0].get_version()]
+	var ends: Array = [fails.call([{"edit": 1}]), fails.call([{"edit": 1}, {"to": "b"}, {"edit": 1}]), fails.call([{"edit": 1}, {"to": "b", "edit": 1}])]
+	_ok(ends == [[true, false, 1, 1], [true, true, 1, 1], [true, true, 1, 1]], "a batch that fails after it went to another scene is rolled back in both, also when the step that went there edited it: %s" % str(ends))
+	Reflect.scene_root_override = null
+	for of in scenes.values():
+		of[0].free()
+		of[1].free()
+	batch.server = null
+	s._confirm_destructive = true
+	_ok(say.call({"op": "undo", "session": "all"}).contains("confirm") and _rf(d + "two.txt") == "two" and not say.call({"op": "undo", "session": "all", "dry_run": true}).contains("confirm:"), "with BECKETT_CONFIRM_DESTRUCTIVE it asks for confirm, a dry run does not")
+	_undo_call(s, "one", "batch_execute", {"op": "undo", "session": "all", "confirm": "true"})
+	_ok(not FileAccess.file_exists(d + "two.txt") and _rf(d + "a.txt") == "a as it was", "session=all takes everybody's changes back")
+	s._confirm_destructive = false
+
+	# A restart, and a record nobody here wrote.
+	_undo_call(s, "one", "write_file", {"path": d + "a.txt", "content": "before the restart"})
+	_journal_restart()
+	_undo_call(s, "one", "batch_execute", {"op": "undo"})
+	_ok(_rf(d + "a.txt") == "a as it was", "a client that keeps its session id takes its changes back after a restart, too")
+	var reads := "setting:" + "beckett/allow_outside_reads"
+	var up := d + "x/../../outside.txt"
+	_wf(d + "bad.txt", "now")
+	var crafted := PackedStringArray()
+	for with in [{"key": reads, "was": "true", "now": "", "val": Marshalls.variant_to_base64(true), "disk": ""}, {"key": up, "was": "", "now": "x"}, {"key": d + "bad.txt", "was": "never kept".sha256_text(), "now": "now".sha256_text()}]:
+		var line := {"n": 1, "t": int(Time.get_unix_time_from_system()), "s": "crafted0", "by": "", "tool": "t"}
+		line.merge(with)
+		crafted.append(JSON.stringify(line))
+	_journal_restart()
+	_wf(Journal.dir + "log.jsonl", "\n".join(crafted) + "\n")
+	var c: Dictionary = _undo_call(s, "one", "batch_execute", {"op": "undo", "session": "crafted0"})
+	_ok(c["left"].size() == 3 and str(c["left"][reads]).contains("owner's switch") and str(c["left"][up]).contains("..") and str(c["left"][d + "bad.txt"]).contains("no good copy") and not ProjectSettings.get_setting("beckett/allow_outside_reads", false) and _rf(d + "bad.txt") == "now",
+		"a crafted record sets no guarded setting, reaches no path a write may not, and restores nothing it has no copy of: %s" % JSON.stringify(c["left"]))
+
+	# Every client that connects is a session of its own, by the name it gives.
+	var ids: Array = []
+	for client in ["first", "second"]:
+		var res := _http_req(s, "POST", {}, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": client, "version": "0"}}})
+		ids.append(str(res["headers"]["Mcp-Session-Id"]))
+	_undo_call(s, ids[1], "write_file", {"path": d + "c.txt", "content": "1"})
+	_undo_call(s, ids[0], "write_file", {"path": d + "c.txt", "content": "2"})
+	_undo_call(s, "", "write_file", {"path": d + "c.txt", "content": "3"})
+	var last: Array = Journal.records().slice(-3).map(func(rec: Dictionary) -> Array: return [rec["s"], rec["by"]])
+	_ok(ids[0] != ids[1] and last == [[MCPServer.session_key(ids[1]), "second"], [MCPServer.session_key(ids[0]), ""], [MCPServer.session_key(s._session_id), ""]], "each initialize is a session of its own, and a client without an id has the editor's: %s" % str(last))
+	s.free()
+	_journal_off()
+	return true
+
+
+## The editor's undo manager, as far as the change journal asks it for the history that resource edits share.
+class _SharedHistory extends RefCounted:
+	var h := UndoRedo.new()
+
+	func get_history_undo_redo(_id: int) -> UndoRedo:
+		return h
+
+
+func _t_change_undo_users() -> bool:
+	print("[unit] 1.18 op=undo: a file Beckett made stays while something that stays uses it")
+	_journal_on()
+	var d := _UNDO_RES
+	var cname := "Zz%sMade" % "UnitUndo"  # in pieces, like the uid: this file is one of those that are searched
+	var uid := ResourceUID.id_to_text(ResourceUID.create_id())
+	_wf(d + "own.gd", "extends Node\n")
+	var made := {"by_path.gd": "extends Node\n", "by_class.gd": "class_name %s\nextends Node\n" % cname, "by_relative.gd": "extends Node\n", "by_uid.gd": "extends Node\n", "by_scene.gd": "extends Node\n",
+		cname + "Cs.cs": "public partial class %sCs : Godot.Node {}\n" % cname, "free.gd": "extends Node\n\nconst A := preload(\"free_too.gd\")\n", "free_too.gd": "extends Node\n"}
+	for f in made:
+		_undo_write(d + f, made[f])
+	_wf(d + "by_uid.gd.uid", uid + "\n")
+	_wf(d + "own.gd", "extends Node\n\nvar a := load(\"%sby_path.gd\")\nvar b: %s\nvar c := preload(\"./by_relative.gd\")\nvar e := load(\"%s\")\nvar free_too := 1\n" % [d, cname, uid])
+	_wf(d + "own.tscn", "[gd_scene format=3]\n\n[ext_resource type=\"Script\" path=\"%sby_scene.gd\" id=\"1\"]\n" % d)
+	_wf(d + "Own.cs", "public partial class Own : Godot.Node { %sCs made; }\n" % cname)
+	var everything := {}
+	for r in Journal.records():
+		everything[r["n"]] = true
+	var t := Time.get_ticks_msec()
+	var plan := ChangeUndo.plan_of(Journal.records(), everything)
+	var goes: Array = plan["to"].keys()
+	goes.sort()
+	var stays: Array = plan["left"].keys()
+	stays.sort()
+	_ok(goes == [d + "free.gd", d + "free_too.gd"], "two that only use each other go (%s, %d ms)" % [str(goes), Time.get_ticks_msec() - t])
+	_ok(stays == [d + cname + "Cs.cs", d + "by_class.gd", d + "by_path.gd", d + "by_relative.gd", d + "by_scene.gd", d + "by_uid.gd"] and plan["left"][d + "by_class.gd"] == d + "own.gd, which stays, uses it" and plan["left"][d + "by_scene.gd"] == d + "own.tscn, which stays, uses it"
+		and plan["left"][d + cname + "Cs.cs"] == d + "Own.cs, which stays, uses it", "one named by its path, a relative path, its uid, its class (C# too) or a scene stays, with who uses it: %s" % JSON.stringify(plan["left"]))
+	DirAccess.remove_absolute(d + "own.tscn")
+	DirAccess.remove_absolute(d + "Own.cs")
+	_wf(d + "own.gd", "extends Node\n")
+	_ok(ChangeUndo.plan_of(Journal.records(), everything)["to"].size() == made.size(), "...and goes once nothing does")
+	ProjectSettings.set_setting("beckett_unit/undo", d + "free.gd")
+	plan = ChangeUndo.plan_of(Journal.records(), everything)
+	_ok(plan["left"].size() == 2 and plan["left"][d + "free.gd"].contains("beckett_unit/undo") and plan["left"][d + "free_too.gd"].contains("free.gd, which stays"), "a project setting counts, and what stays keeps what it uses: %s" % JSON.stringify(plan["left"]))
+	ProjectSettings.set_setting("beckett_unit/undo", null)
+
+	# A resource the editor has loaded: an unsaved edit that stays, whoever made it, keeps the file.
+	var tres := "[gd_resource type=\"Gradient\" format=3]\n\n[resource]\n"
+	_wf(d + "g.tres", tres)
+	var g: Gradient = load(d + "g.tres")
+	var n := _undo_write(d + "g.tres", tres + "interpolation_mode = 1\n")
+	g.interpolation_mode = 2
+	var stays_for := func(changes: Array) -> bool:
+		Journal.pending = {d + "g.tres": changes}
+		plan = ChangeUndo.plan_of(Journal.records(), {n: true})
+		return plan["to"].is_empty() and str(plan["left"].get(d + "g.tres")).contains("unsaved edits")
+	_ok(stays_for.call([0]) and stays_for.call([n + 1]), "a file whose loaded copy has an unsaved edit by hand, or by another session, stays: %s" % JSON.stringify(plan["left"]))
+	var shared := _SharedHistory.new()
+	Journal.undo_redo = shared
+	var ours := "MCP set_property g #%d" % (n + 1)
+	var marked: Array = []
+	for names in [[ours], [ours, "Set Color"], [ours, "Set Color", "MCP set_property g #%d" % (n + 2)], ["Set Color", ours]]:
+		shared.h.clear_history()
+		for text in names:
+			shared.h.create_action(text)
+			shared.h.commit_action()
+		Journal.pending = {d + "g.tres": [n + 1]}
+		Journal.begin("save_scene", "one")
+		Journal.before_copy(d + "g.tres")
+		_wf(d + "g.tres", tres + "; %d\n" % marked.size())
+		Journal.end()
+		marked.append(Journal.records().back().has("by_hand"))
+	_ok(marked == [false, true, true, false], "saved after an edit by hand that came later than Beckett's, a resource file is not Beckett's alone to take back: %s" % str(marked))
+	Journal.undo_redo = null
+	shared.h.free()
+	Journal.pending = {}
+	_journal_off()
+	return true
+
+
+func _t_change_hooks() -> bool:
+	print("[unit] 1.18 op=undo: every tool that writes to the project records it first")
+	var no_change := ["change_undo.gd:_as_text"]  # a file in user:// that is gone again before it returns
+	var writes := RegEx.create_from_string("FileAccess\\.WRITE|ResourceSaver\\.save\\(|\\.save_png\\(|ProjectSettings\\.save\\(|EditorInterface\\.(save_scene|play_)|set_plugin_enabled\\(")
+	var records := RegEx.create_from_string("Journal(Script)?\\.before|_write_next\\(")
+	var bare_step := RegEx.create_from_string("create_action\\((?!Journal\\.step\\()")
+	var silent: Array = []
+	var unnamed: Array = []
+	var seen := 0
+	for f in _addon_gd_files("res://addons/beckett/tools"):
+		var bodies := {}
+		var fn := ""
+		for line in _code_of(FileAccess.get_file_as_string(f)).split("\n"):
+			if line.begins_with("func ") or line.begins_with("static func "):
+				fn = "%s:%s" % [f.get_file(), line.get_slice("func ", 1).get_slice("(", 0)]
+			bodies[fn] = str(bodies.get(fn, "")) + line + "\n"
+		for name in bodies:
+			if bare_step.search(bodies[name]) != null:
+				unnamed.append(name)
+			if writes.search(bodies[name]) != null:
+				seen += 1
+				if records.search(bodies[name]) == null and not name in no_change:
+					silent.append(name)
+	_ok(seen >= 12 and silent.is_empty(), "each of the %d functions in tools/ that write calls Journal.before (or before_saves, before_copy, before_value) first%s" % [seen, "" if silent.is_empty() else "; these do not, so op=undo cannot take back what they write: " + ", ".join(silent)])
+	_ok(unnamed.is_empty(), "every undo step they make has its change's number in its name: create_action(Journal.step(...))%s" % ("" if unnamed.is_empty() else "; not these: " + ", ".join(unnamed)))
+
+	# delete_node and reparent_node take a branch out of the tree, which takes the owner off what is under it.
+	var root := Node.new()
+	var branch := _rn_add(root, Node.new(), "Branch", root)
+	var kid := _rn_add(branch, Node.new(), "Kid", root)
+	var placed := _rn_add(kid, Node.new(), "Placed", root)
+	_rn_add(placed, Node.new(), "Inside", placed)  # an instanced scene's own node
+	var loose := Node.new()
+	branch.add_child(loose)
+	_ok(SceneTools._owned_from_above(branch) == [branch, kid, placed], "the nodes whose owner has to be set again: the branch and what the scene owns under it, not what an instanced scene owns")
+	root.free()
 	return true
 
 
@@ -9107,6 +9799,36 @@ func _t_held_inputs() -> bool:
 	return true
 
 
+## A game played without the editor finds nobody on its port. macOS 26.7 calls such a port connected until the first write
+## fails; the runtime took that for a link it had lost and dialed again at once, with an engine error every other frame
+## (270 of them in the first CI run of 1.18 on macOS). Other systems refuse it straight away, so they pass either way.
+func _t_runtime_no_editor() -> bool:
+	print("[unit] v1.18 runtime with no editor on its port: it dials again after 2 s, not at once")
+	var nobody := TCPServer.new()
+	if nobody.listen(0, "127.0.0.1") != OK:
+		print("  skip  no loopback socket on this machine")
+		return true
+	var rt = MCPRuntime.new()
+	rt._port = nobody.get_local_port()
+	nobody.stop()
+	rt._dial()
+	var dials := {rt._peer.get_instance_id(): true}
+	for i in 60:
+		rt._process(1.0 / 60.0)
+		dials[rt._peer.get_instance_id()] = true
+		OS.delay_msec(3)
+	_ok(dials.size() == 1 and not rt._was_connected, "one dial in the first second, and no link that would have been lost (%d)" % dials.size())
+	if rt._peer.get_status() == StreamPeerTCP.STATUS_CONNECTING:
+		print("  skip  this system is still finding out that nobody listens (Windows takes 2 s), so the second dial is not looked at")
+	else:
+		for i in 12:
+			rt._process(0.1)
+			dials[rt._peer.get_instance_id()] = true
+		_ok(dials.size() == 2, "...and the next one after two (%d)" % dials.size())
+	rt.free()
+	return true
+
+
 func _t_runtime_invariants_restart() -> bool:
 	print("[unit] v1.16 runtime: invariants ride the windows, the scene restart refuses what it cannot restart")
 	var rt = MCPRuntime.new()
@@ -9150,10 +9872,11 @@ func _t_runtime_invariants_restart() -> bool:
 	var busy: Dictionary = rt._dispatch({"cmd": "ui_do_open", "steps": [{"wait": {"ms": 1}}], "invariants": [{"name": "other", "expr": "1 == 1"}]})
 	_ok(not bool(busy["ok"]) and str(busy["error"]).contains("already open") and rt._inv.results().size() == 1 and str(rt._inv.results()[0]["name"]) == "x_low", "a second ui_do_open is refused and does not swap the running window's rules")
 	probe.x = 0.0
-	var t0 := Time.get_ticks_msec()
-	while rt._ui_do.active and Time.get_ticks_msec() - t0 < 3000:
+	for i in 4:  # before the window's own 60 ms begin: a busy machine gets through two frames in that time, and the third breaks the rule
 		probe.x += 1.0
 		rt._physics_process(0.0)
+	var t0 := Time.get_ticks_msec()
+	while rt._ui_do.active and Time.get_ticks_msec() - t0 < 3000:
 		rt._ui_do.tick()
 		OS.delay_msec(8)
 	var st_mid: Dictionary = rt._dispatch({"cmd": "ui_do_status"})
@@ -9980,10 +10703,10 @@ func _t_playtest_save_checks() -> bool:
 	var PT = load(_PLAYTEST_TOOLS_PATH)
 	_ok(PT.schema_for([], []) == 1 and PT.schema_for([{"click": "Go"}, {"assert": {"condition": "true"}}], []) == 1, "a steps suite with no new feature stays schema 1")
 	_ok(PT.schema_for([{"click": "Go"}, {"inject": {"set": []}}], []) == 2 and PT.schema_for([{"kind": "inject"}], []) == 2 and PT.schema_for([], [{"name": "a", "expr": "true"}]) == 2, "an inject step (either spelling) or an invariant makes it schema 2")
-	var future := {"name": name, "scene": "res://x.tscn", "events": events, "schema_version": 3}
+	var future := {"name": name, "scene": "res://x.tscn", "events": events, "schema_version": 4}
 	pt._store(name, future)
 	var too_new: Dictionary = pt._load(name)
-	_ok(too_new.has("error") and str(too_new["error"]).contains("schema_version 3") and str(too_new["error"]).contains("reads up to 2"), "a suite from a newer Beckett is refused, naming both versions: %s" % str(too_new.get("error", "")))
+	_ok(too_new.has("error") and str(too_new["error"]).contains("schema_version 4") and str(too_new["error"]).contains("reads up to 3"), "a suite from a newer Beckett is refused, naming both versions: %s" % str(too_new.get("error", "")))
 	pt._store(name, {"name": name, "scene": "res://x.tscn", "events": events, "schema_version": 1, "invariants": [{"name": "a", "expr": "true"}]})
 	_ok(not pt._load(name).has("error"), "...while an older-schema suite (even one a person added invariants to by hand) still loads")
 	_pt_cleanup([name], made_dir)
@@ -10208,13 +10931,22 @@ func _t_playtest_repeat() -> bool:
 	return true
 
 
+## A headless runner that judges `scene`. The real one reads the tree's current scene, and one outside the tree has none.
+func _runner_on(scene: Node) -> Node:
+	var sub := GDScript.new()
+	sub.source_code = "extends \"%s\"\n\nvar scene: Node\n\n\nfunc _scene() -> Node:\n\treturn scene\n" % _PLAYTEST_RUNNER_PATH
+	sub.reload()
+	var r: Node = sub.new()
+	r.set("scene", scene)
+	return r
+
+
 func _t_runner_verdicts() -> bool:
 	print("[unit] v1.16 headless runner: blocked is not failed, invariants are checked, the exit code tells them apart")
-	var r = load(_PLAYTEST_RUNNER_PATH).new()
 	var scene := _InvProbe.new()
 	scene.name = "RunnerScene"
 	root.add_child(scene)
-	r._scene = scene
+	var r = _runner_on(scene)
 	_ok(r._eval_assert({"type": "node_state", "target": "Missing", "property": "health", "equals": 3})["status"] == "blocked", "an assert reading a node that is not there is blocked")
 	_ok(r._eval_assert({"type": "node_state", "target": ".", "property": "health", "equals": 3})["status"] == "pass" and r._eval_assert({"type": "node_state", "target": ".", "property": "health", "equals": 4})["status"] == "fail", "...and one that read the node judges it (pass / fail)")
 	_ok(r._eval_assert({"type": "expr", "condition": "health >"})["status"] == "fail", "an expression that does not parse is a loud fail")
@@ -12620,6 +13352,201 @@ func _identifiers(src: String) -> Array:
 	return seen.keys()
 
 
+# ---------------------------------------------------------------- batch_execute: one scene switch per call
+# Every step of a batch runs inside one editor frame, and Godot 4.7.2 can crash (signal 11) when a scene enters and
+# leaves the edited slot within one frame (Pixvale, 2026-11-04). Fake tools stand in for the scene tools and plain
+# nodes for the open scene (Reflect.scene_root_override), so the whole loop runs here without an editor.
+
+func _t_batch_one_switch() -> bool:
+	print("[unit] batch_execute changes the edited scene at most once")
+	var BT = load("res://addons/beckett/tools/batch_tools.gd")
+	var none := PackedStringArray()
+	var open := PackedStringArray(["res://p.tscn", "res://q.tscn"])
+
+	# The rule, as pure functions.
+	_ok(BT.second_switch([_bs_open("res://a.tscn"), _bs_open("res://b.tscn")], "res://p.tscn") == 1,
+		"two open_scene steps to two other scenes: the second one is the second switch")
+	_ok(BT.second_switch([_bs_open("res://a.tscn"), {"tool": "create_node", "args": {}}, _bs_open("res://a.tscn")], "res://p.tscn") == -1
+		and BT.second_switch([_bs_open("res://p.tscn"), _bs_open("res://a.tscn")], "res://p.tscn") == -1,
+		"opening the scene that is open already is no switch, before or after another step")
+	_ok(BT.second_switch(["junk", {"name": "create_node"}, _bs_open("res://a.tscn"), {"tool": "set_property", "args": {}},
+		{"name": "open_scene", "arguments": {"path": "res://b.tscn"}}], "") == 4,
+		"other steps and a step that is no object are read past, and the {name, arguments} spelling counts too")
+	_ok(BT.switches_scene("open_scene", {"path": "res://a.tscn"}, "res://p.tscn", none, false)
+		and not BT.switches_scene("open_scene", {"path": "res://p.tscn"}, "res://p.tscn", none, false)
+		and BT.switches_scene("apply_template", {"template": "x"}, "res://p.tscn", none, false),
+		"open_scene switches unless it names the open scene; apply_template can (it opens its main_scene)")
+	_ok(not BT.switches_scene("write_file", {"path": "res://q.tscn"}, "res://p.tscn", open, false)
+		and BT.switches_scene("write_file", {"path": "res://q.tscn"}, "res://p.tscn", open, true)
+		and BT.switches_scene("rescan_filesystem", {"paths": ["res://a.gd", "res://p.tscn"]}, "res://p.tscn", open, true),
+		"a write to an open scene switches only with auto_reload_scenes on (the editor reloads it at the end of the frame)")
+	_ok(not BT.switches_scene("write_file", {"path": "res://a.tscn"}, "res://p.tscn", open, true)
+		and not BT.switches_scene("write_script", {"path": "res://a.gd"}, "res://p.tscn", open, true)
+		and not BT.switches_scene("create_node", {"type": "Node"}, "res://p.tscn", open, true),
+		"a write to a scene that is not open, a script, and every other tool are no switch")
+	_ok(BT.switches_scene("batch_execute", {"steps": [{"tool": "zz_edit"}, _bs_open("res://a.tscn")]}, "res://p.tscn", none, false)
+		and not BT.switches_scene("batch_execute", {"steps": [_bs_open("res://p.tscn"), {"tool": "zz_edit"}, "junk"]}, "res://p.tscn", none, false)
+		and not BT.switches_scene("batch_execute", {"steps": "junk"}, "res://p.tscn", none, false),
+		"a batch_execute step switches when one of its own steps would")
+
+	# The loop itself, with fake tools on a server of its own.
+	var prev_reload: Variant = ProjectSettings.get_setting(ProjectTools.AUTO_RELOAD_SCENES, null)
+	ProjectSettings.set_setting(ProjectTools.AUTO_RELOAD_SCENES, false)
+	var s = MCPServer.new()
+	s.registry = Registry.new()
+	var ran := {"open_scene": 0, "zz_edit": 0, "apply_template": 0}
+	var scenes: Array = []
+	var stand_in := func(path: String) -> void:
+		var n := Node.new()
+		n.scene_file_path = path
+		scenes.append(n)
+		Reflect.scene_root_override = n
+	var fake_open := func(a: Dictionary) -> Dictionary:
+		ran["open_scene"] += 1
+		var p := str(a.get("path", ""))
+		if Reflect.open_scene_file() != p:  # as in the editor: opening the open scene changes nothing
+			stand_in.call(p)
+		return {"text": "opened " + p}
+	var fake_edit := func(_a: Dictionary) -> Dictionary:
+		ran["zz_edit"] += 1
+		return {"text": "edited"}
+	# A step that switches without saying so (a @tool method reached through call_method, say).
+	var fake_switch := func(a: Dictionary) -> Dictionary:
+		stand_in.call(str(a.get("path", "")))
+		return {"text": "switched"}
+	# A template without a main_scene: it opens nothing.
+	var fake_template := func(_a: Dictionary) -> Dictionary:
+		ran["apply_template"] += 1
+		return {"text": "copied"}
+	s.registry.register({"name": "open_scene", "description": "fake", "handler": fake_open})
+	s.registry.register({"name": "zz_edit", "description": "fake", "handler": fake_edit})
+	s.registry.register({"name": "zz_switch", "description": "fake", "handler": fake_switch})
+	s.registry.register({"name": "apply_template", "description": "fake", "handler": fake_template})
+	var bt = BT.new()
+	bt.server = s
+	stand_in.call("res://p.tscn")
+
+	var r1: Dictionary = bt._batch_execute({"steps": [_bs_open("res://a.tscn"), {"tool": "zz_edit"}, _bs_open("res://b.tscn")]})
+	_ok(str(r1.get("error", "")).begins_with("one scene switch per batch_execute: step 2 ") and ran["open_scene"] == 0 and ran["zz_edit"] == 0
+		and Reflect.open_scene_file() == "res://p.tscn",
+		"two switches the steps show up front are refused before the first step runs, and nothing changed: %s" % str(r1))
+	var r2: Dictionary = bt._batch_execute({"steps": [_bs_open("res://a.tscn"), {"tool": "zz_edit"}, _bs_open("res://a.tscn")]})
+	_ok(r2.has("json") and bool(r2["json"]["ok"]) and int(r2["json"]["ran"]) == 3 and ran["open_scene"] == 2 and Reflect.open_scene_file() == "res://a.tscn",
+		"one switch, an edit and an open of the scene now open all run: %s" % str(r2))
+	var r3: Dictionary = bt._batch_execute({"steps": [_bs_open("res://b.tscn")]})
+	_ok(r3.has("json") and bool(r3["json"]["ok"]) and Reflect.open_scene_file() == "res://b.tscn",
+		"the next call may switch again: the rule is per call, and a call of its own runs on a later frame")
+
+	ran["open_scene"] = 0
+	ran["zz_edit"] = 0
+	var j4: Dictionary = bt._batch_execute({"steps": [{"tool": "zz_switch", "args": {"path": "res://c.tscn"}}, _bs_open("res://d.tscn"), {"tool": "zz_edit"}],
+		"stop_on_error": false}).get("json", {})
+	_ok(not bool(j4.get("ok", true)) and int(j4.get("failed_at", -1)) == 1 and int(j4.get("ran", 0)) == 2
+		and str(j4["results"][1]["error"]).begins_with("one scene switch per batch_execute: step 0 already changed the edited scene")
+		and ran["open_scene"] == 0 and ran["zz_edit"] == 0 and Reflect.open_scene_file() == "res://c.tscn",
+		"a switch nothing announced is seen after its step: the next switching step is refused before it runs, and the batch stops there although stop_on_error=false: %s" % str(j4))
+	_ok(str(j4.get("note", "")).contains("The edited scene is now res://c.tscn"), "...and the reply says which scene is open now: %s" % str(j4.get("note", "")))
+
+	var j5: Dictionary = bt._batch_execute({"steps": [_bs_open("res://e.tscn"), {"tool": "apply_template", "args": {"template": "x"}}]}).get("json", {})
+	_ok(int(j5.get("failed_at", -1)) == 1 and ran["apply_template"] == 0 and str(j5["results"][1]["error"]).begins_with("one scene switch per batch_execute"),
+		"apply_template after a switch is refused before it runs: it can open its main scene: %s" % str(j5))
+	var r6: Dictionary = bt._batch_execute({"steps": [{"tool": "apply_template", "args": {"template": "x"}}, _bs_open("res://f.tscn")]})
+	_ok(r6.has("json") and bool(r6["json"]["ok"]) and ran["apply_template"] == 1 and Reflect.open_scene_file() == "res://f.tscn",
+		"...while a template that opened nothing, first in the batch, leaves the one switch to open_scene: %s" % str(r6))
+	ProjectSettings.set_setting(ProjectTools.AUTO_RELOAD_SCENES, true)
+	var j7: Dictionary = bt._batch_execute({"steps": [{"tool": "apply_template", "args": {"template": "x"}}, _bs_open("res://g.tscn")]}).get("json", {})
+	_ok(int(j7.get("failed_at", -1)) == 1 and ran["apply_template"] == 2 and Reflect.open_scene_file() == "res://f.tscn",
+		"with auto_reload_scenes on, a template that ran counts as the switch: a scene it wrote may reload at the end of the frame: %s" % str(j7))
+
+	ProjectSettings.set_setting(ProjectTools.AUTO_RELOAD_SCENES, prev_reload)
+	Reflect.scene_root_override = null
+	for n in scenes:
+		n.free()
+	s.free()
+	return true
+
+
+func _bs_open(path: String) -> Dictionary:
+	return {"tool": "open_scene", "args": {"path": path}}
+
+
+## Separate tool calls that wait in the same frame (parallel calls, several sessions on one editor) run in that one
+## frame. After a call that switched the edited scene, the HTTP server serves the rest on the next frame, so two
+## calls that each switch scenes never do it within one frame (36 crashes in 318 such pairs on 4.7.2, 2026-11-04).
+func _t_scene_switch_frame_hold() -> bool:
+	print("[unit] after a call that switched the edited scene, the requests still waiting wait a frame")
+	# The server: a call that left another root in the edited slot asks the HTTP server to hold.
+	var s = MCPServer.new()
+	s.registry = Registry.new()
+	s.http = HttpServer.new()
+	var scenes: Array = []
+	var switch_to := func(a: Dictionary) -> Dictionary:
+		var n := Node.new()
+		n.scene_file_path = str(a.get("path", ""))
+		scenes.append(n)
+		Reflect.scene_root_override = n
+		return {"text": "switched"}
+	var edit := func(_a: Dictionary) -> Dictionary:
+		return {"text": "edited"}
+	s.registry.register({"name": "zz_switch", "description": "fake", "handler": switch_to})
+	s.registry.register({"name": "zz_edit", "description": "fake", "handler": edit})
+	switch_to.call({"path": "res://p.tscn"})
+	s._call_tool(1, {"name": "zz_edit", "arguments": {}})
+	_ok(not s.http._hold, "a call that leaves the open scene alone holds nothing")
+	s._call_tool(2, {"name": "zz_switch", "arguments": {"path": "res://a.tscn"}})
+	_ok(s.http._hold, "a call that switched the edited scene holds the rest of the frame")
+	Reflect.scene_root_override = null
+	for n in scenes:
+		n.free()
+	s.http.free()
+	s.http = null
+	s.free()
+
+	# The HTTP loop, over real loopback sockets: two whole requests waiting before one frame. Without a hold both
+	# are served in it (so the pair really lands in one frame); with one, the second waits for the next frame.
+	for hold in [false, true]:
+		var http = HttpServer.new()
+		var served: Array = []
+		http.request_handler = func(req: Dictionary) -> Dictionary:
+			served.append(str(req["body"]))
+			if hold:
+				http.hold_rest_of_frame()
+			return {"status": 200, "headers": {}, "body": "{}"}
+		if http.start(0) != OK:
+			print("  skip  no loopback listener on this machine")
+			http.free()
+			return true
+		var clients: Array = []
+		for body in ["one", "two"]:
+			var c := StreamPeerTCP.new()
+			c.connect_to_host("127.0.0.1", http.port)
+			clients.append([c, body])
+		var t0 := Time.get_ticks_msec()
+		var connected := false
+		while not connected and Time.get_ticks_msec() - t0 < 3000:
+			connected = true
+			for p in clients:
+				p[0].poll()
+				connected = connected and p[0].get_status() == StreamPeerTCP.STATUS_CONNECTED
+			OS.delay_msec(5)
+		for p in clients:
+			var b: String = p[1]
+			p[0].put_data(("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s" % [b.length(), b]).to_utf8_buffer())
+		OS.delay_msec(100)
+		http._process(0.0)
+		var in_first := served.size()
+		http._process(0.0)
+		if hold:
+			_ok(in_first == 1 and served.size() == 2, "with a hold, one request is served in the frame and the other on the next (%d, then %d)" % [in_first, served.size()])
+		else:
+			_ok(in_first == 2, "without one, both waiting requests are served in the same frame (%d): the case the hold is for" % in_first)
+		for p in clients:
+			p[0].disconnect_from_host()
+		http.stop()
+		http.free()
+	return true
+
+
 # ---------------------------------------------------------------- game-owned state (v1.16 M5c)
 # A node in the group beckett_state (or mcp_state) answers _beckett_state() (or _mcp_state()). runtime/game_state.gd
 # reads, caps and judges it; get_remote_tree state=true lists it; the playtest `state` step asserts on it.
@@ -13646,6 +14573,14 @@ func _xf_run(doc_in: Dictionary, name: String, opts: Dictionary = {}, patch: Arr
 	return {"code": code, "out": text, "result": result, "built": built}
 
 
+## The headless runner, op=fuzz, op=reach and all they need, into a scratch project that holds nothing else of Beckett.
+func _put_runner(dir: String) -> void:
+	for f in ["plugin.cfg", "core/path_guard.gd", "core/callargs.gd", "core/typed_json.gd", "core/version.gd", "core/subprocess.gd", "runtime/invariants.gd", "runtime/input_codec.gd", "runtime/game_state.gd", "runtime/physics_overlap.gd",
+			"runtime/replay_perf.gd", "runtime/game_log_sink.gd", "runtime/ui_inspect.gd", "runtime/drive_aim.gd", "runtime/stand_ins.gd", "runtime/fresh_run.gd", "runtime/fresh_main.gd", "runtime/fuzz_player.gd",
+			"runtime/goal.gd", "runtime/reach_player.gd", "runtime/playtest_runner.gd", "runtime/playtest_runner.tscn", "tools/playtest_fuzz.gd", "tools/playtest_reach.gd"]:
+		_wf("%s/addons/beckett/%s" % [dir, f], FileAccess.get_file_as_string("res://addons/beckett/" + f))
+
+
 ## The headless runner in a child engine, on the fixture game: a recorded walk comes out exactly as long as it was
 ## recorded. Before 1.16 M5c it delivered input through the engine's buffer only, and a run that had fallen behind
 ## on its first frames (a scene load) ran several physics frames per engine iteration, so a 10-frame walk was
@@ -13657,8 +14592,7 @@ func _t_runner_frame_exact() -> bool:
 	_wf(_XF_DIR + "/player.gd", _XF_PLAYER)
 	_wf(_XF_DIR + "/arena.gd", _XF_ARENA)
 	_wf(_XF_DIR + "/arena.tscn", _XF_SCENE)
-	for f in ["core/path_guard.gd", "core/callargs.gd", "core/typed_json.gd", "runtime/invariants.gd", "runtime/input_codec.gd", "runtime/game_state.gd", "runtime/physics_overlap.gd", "runtime/replay_perf.gd", "runtime/playtest_runner.gd", "runtime/playtest_runner.tscn"]:
-		_wf("%s/addons/beckett/%s" % [_XF_DIR, f], FileAccess.get_file_as_string("res://addons/beckett/" + f))
+	_put_runner(_XF_DIR)
 	var walk := {"name": "walk", "scene": "res://arena.tscn", "events": [
 			{"type": "key", "keycode": "Right", "pressed": true, "f": 3.0}, {"type": "key", "keycode": "Right", "pressed": false, "f": 13.0}],
 		"asserts": [{"type": "expr", "condition": "get_node('Player').position.x == 10.0"}]}
@@ -13967,11 +14901,10 @@ func _t_physics_overlap_playtest() -> bool:
 	_ok(res["status"] == "fail" and str(res["detail"]).contains("min_depth") and fb.last_cmd.is_empty(), "a malformed assert fails before the game is asked")
 
 	# the headless runner judges it from this process's physics
-	var r = load(_PLAYTEST_RUNNER_PATH).new()
 	var scene := _InvProbe.new()
 	scene.name = "OverlapRunnerScene"
 	root.add_child(scene)
-	r._scene = scene
+	var r = _runner_on(scene)
 	var rj: Dictionary = r._eval_assert({"type": "no_overlap", "paths": ["Missing"]})
 	_ok(rj["status"] == "blocked" and str(rj["detail"]).contains("node not found"), "runner: a path that names nothing is blocked")
 	rj = r._eval_assert({"type": "no_overlap", "paths": ["."]})
@@ -14098,8 +15031,7 @@ func _t_physics_overlap_runner() -> bool:
 		_rm_tree(_POR_DIR)
 		_wf(_POR_DIR + "/project.godot", "config_version=5\n\n[application]\n\nconfig/name=\"m5d_overlap_runner\"\n")
 		_wf(_POR_DIR + "/world.tscn", _POR_WORLD % str(variant[1]))
-		for f in ["core/path_guard.gd", "core/callargs.gd", "core/typed_json.gd", "runtime/invariants.gd", "runtime/input_codec.gd", "runtime/game_state.gd", "runtime/physics_overlap.gd", "runtime/replay_perf.gd", "runtime/playtest_runner.gd", "runtime/playtest_runner.tscn"]:
-			_wf("%s/addons/beckett/%s" % [_POR_DIR, f], FileAccess.get_file_as_string("res://addons/beckett/" + f))
+		_put_runner(_POR_DIR)
 		var suite := {"name": "scan", "scene": "res://world.tscn", "events": [{"type": "key", "keycode": "Right", "pressed": true, "f": 1.0}, {"type": "key", "keycode": "Right", "pressed": false, "f": 2.0}],
 			"asserts": [{"type": "no_overlap"}]}
 		_wf(_POR_DIR + "/tests/playtests/scan.json", JSON.stringify(suite))
@@ -15496,7 +16428,7 @@ func _ee_run_runner(suites: Dictionary) -> Dictionary:
 
 
 func _t_review_early_end() -> bool:
-	print("[unit] 1.16 review: a game that quits, frees its scene or replaces the runner mid-replay ends the run blocked, never green and never hung")
+	print("[unit] 1.16 review: a game that quits or frees its scene mid-replay ends the run blocked, never green and never hung; one that changes scene is judged in the new one")
 	var events := [{"type": "key", "keycode": "Right", "pressed": true, "f": 3.0}, {"type": "key", "keycode": "Right", "pressed": false, "f": 38.0}]
 	# --- the exported test (extends SceneTree), in a project with no addon
 	_rm_tree(_XF_DIR)
@@ -15523,8 +16455,7 @@ func _t_review_early_end() -> bool:
 
 	# --- the headless runner (a node inside the game's tree), in a project that has only what it needs
 	_wf(_XF_DIR + "/project.godot", "config_version=5\n\n[application]\n\nconfig/name=\"review_runner_fixture\"\n")
-	for f in ["core/path_guard.gd", "core/callargs.gd", "core/typed_json.gd", "runtime/invariants.gd", "runtime/input_codec.gd", "runtime/game_state.gd", "runtime/physics_overlap.gd", "runtime/replay_perf.gd", "runtime/playtest_runner.gd", "runtime/playtest_runner.tscn"]:
-		_wf("%s/addons/beckett/%s" % [_XF_DIR, f], FileAccess.get_file_as_string("res://addons/beckett/" + f))
+	_put_runner(_XF_DIR)
 	_wf(_XF_DIR + "/quitter.gd", _EE_QUITTER)
 	_wf(_XF_DIR + "/quitter.tscn", _ee_scene("quitter.gd"))
 	_wf(_XF_DIR + "/freer.gd", _EE_FREER)
@@ -15546,13 +16477,835 @@ func _t_review_early_end() -> bool:
 	_ok(f3_ok, "the game quits mid-replay: the runner says the run ended early and how many suites were not judged; an earlier failure keeps the exit code at 1%s" % ("" if f3_ok else ": " + str(f3["out"]).left(300).c_escape()))
 	var f4 := _ee_run_runner({"a_ok": suite.call("plain", "n > 5", []), "b_quit": suite.call("quitter", "true", [])})
 	_ok(f4["code"] == 2 and str(f4["out"]).contains("ok   a_ok") and str(f4["out"]).contains("BLOCKED: the run ended early") and str(f4["out"]).contains("1/2 suites passed (0 failed, 0 blocked, 1 not judged)"), "...with nothing failed it is exit 2 (it used to be 0 with no summary at all)")
-	var f5 := _ee_run_runner({"a_ok": suite.call("plain", "n > 5", []), "b_switch": suite.call("switcher", "true", [])})
-	_ok(f5["code"] == 2 and str(f5["out"]).contains("BLOCKED: the run ended early") and str(f5["out"]).contains("1/2 suites passed"), "a game that changes the scene replaces the scene the runner runs as: the run ends blocked (exit 2) instead of running on in the new scene for ever")
+	var f5 := _ee_run_runner({"a_switch": suite.call("switcher", "name == 'Other'", [{"name": "small", "expr": "get('n') == null or n < 100"}]), "b_ok": suite.call("plain", "n > 5", [])})
+	_ok(f5["code"] == 0 and str(f5["out"]).contains("2/2 suites passed") and str(f5["out"]).contains("invariant small: held on"), "a game that changes the scene mid-replay plays on in the new scene, is judged there, and the next suite still runs (the run ended blocked before 1.18)%s" % ("" if f5["code"] == 0 else ": " + str(f5["out"]).left(500).c_escape()))
 	var f6 := _ee_run_runner({"a_ok": suite.call("plain", "n > 5", []), "b_ok": suite.call("plain", "n > 6", [])})
 	_ok(f6["code"] == 0 and str(f6["out"]).contains("2/2 suites passed") and not str(f6["out"]).contains("ended early"), "control: two ordinary suites pass, exit 0, and the early-end note is not printed")
 	var f7 := _ee_run_runner({})
 	_ok(f7["code"] == 0 and str(f7["out"]).contains("no suites found") and not str(f7["out"]).contains("ended early"), "control: no suites at all is still a quiet 0")
 	_rm_tree(_XF_DIR)
+	return true
+
+
+# ---------------------------------------------------------------- runs of their own and op=fuzz (v1.18)
+
+## A project whose window is 640x360, for what depends on where things are on screen.
+const _FR_PROJECT := "config_version=5\n\n[application]\n\nconfig/name=\"fresh_runs_fixture\"\n\n[display]\n\nwindow/size/viewport_width=640\nwindow/size/viewport_height=360\n"
+const _FR_CLICK := """extends Node2D
+
+var clicks := 0
+
+
+func _ready() -> void:
+	var go := Button.new()
+	go.size = Vector2(80, 30)
+	go.position = get_viewport_rect().size / 2.0 - go.size / 2.0
+	go.pressed.connect(func() -> void: clicks += 1)
+	add_child(go)
+	var edit := LineEdit.new()
+	edit.name = "Edit"
+	edit.size = Vector2(300, 30)
+	add_child(edit)
+	edit.grab_focus()
+"""
+const _FR_ERROR := """extends Node2D
+
+var n := 0
+
+
+func _physics_process(_delta: float) -> void:
+	n += 1
+	if n == 10:
+		push_error("item %d has no handler" % n)
+"""
+## What must come out the same in every run: chance, the clock, an empty user://, and nothing started outside.
+const _FR_ROLLS := """extends Node2D
+
+var rolls := ""
+
+
+func _ready() -> void:
+	randomize()
+	var rng := RandomNumberGenerator.new()
+	rng.randomize()
+	var seen := FileAccess.file_exists("user://seen.txt")
+	var f := FileAccess.open("user://seen.txt", FileAccess.WRITE)
+	f.store_string("x")
+	f.close()
+	rolls = "%d %d %d %s seen=%s ran=%d" % [randi(), rng.randi(), Time.get_ticks_usec(), Time.get_datetime_string_from_system(), seen,
+		OS.execute(OS.get_executable_path(), PackedStringArray(["--version"]))]
+"""
+const _FR_CRASH := "extends Node2D\n\nvar n := 0\n\n\nfunc _physics_process(_delta: float) -> void:\n\tn += 1\n\tif n == 10:\n\t\tOS.crash(\"planted\")\n"
+const _FR_HANG := "extends Node2D\n\nvar n := 0\n\n\nfunc _physics_process(_delta: float) -> void:\n\tn += 1\n\twhile n == 10:\n\t\tpass\n"
+const _FR_PROBE := """extends SceneTree
+
+const FreshRun := preload("res://addons/beckett/runtime/fresh_run.gd")
+
+
+func _initialize() -> void:
+	for scene in ["rolls", "rolls", "crash", "hang", "quitter"]:
+		var run := FreshRun.new()
+		var why := run.start({"doc": {"name": "x", "scene": "res://%s.tscn" % scene, "seed": 7, "events": [], "settle_frames": 60,
+			"asserts": [{"type": "node_state", "target": ".", "property": "rolls", "equals": "?"}]}, "scripts": FreshRun.StandIns.find()})
+		var dir := run.dir
+		var out := {}
+		while why.is_empty() and out.is_empty():
+			OS.delay_msec(5)
+			out = run.poll(2000 if scene == "hang" else FreshRun.HANG_MS)  # Windows may hold a crashed process for seconds, for its report
+		print("RUN ", JSON.stringify({"scene": scene, "why": why, "left": DirAccess.dir_exists_absolute(dir), "asserts": FreshRun.judged(out)["asserts"]}))
+	quit()
+"""
+## Four buttons: C after A breaks the rule that the score is never negative.
+const _FZ_GAME := """extends Node2D
+
+var armed := false
+var score := 0
+
+
+func _ready() -> void:
+	for i in 4:
+		var b := Button.new()
+		b.name = "ABCD"[i]
+		b.text = b.name
+		b.position = Vector2(20 + 120 * i, 40)
+		b.size = Vector2(80, 30)
+		b.pressed.connect(_on.bind(str(b.name)))
+		add_child(b)
+
+
+func _on(which: String) -> void:
+	if which == "A":
+		armed = true
+	elif which == "C" and armed:
+		score -= 1
+"""
+const _FZ_PROBE := """extends SceneTree
+
+const Fuzz := preload("res://addons/beckett/tools/playtest_fuzz.gd")
+
+var job: RefCounted
+
+
+func _initialize() -> void:
+	job = Fuzz.new()
+	var why: String = job.start({"scene": "res://game.tscn", "seconds": 60, "seed": 1, "invariants": [{"name": "score", "expr": "score >= 0"}]}, _save)
+	print("START ", why)
+
+
+func _save(n: String, suite: Dictionary) -> String:
+	DirAccess.make_dir_recursive_absolute("res://tests/playtests")
+	var f := FileAccess.open("res://tests/playtests/%s.json" % n, FileAccess.WRITE)
+	f.store_string(JSON.stringify(suite))
+	f.close()
+	return ""
+
+
+func _process(_delta: float) -> bool:
+	OS.delay_msec(5)
+	if not job.over and not (job.status()["bugs_so_far"] as Array).is_empty():
+		job.cancel()  # one is what this is about
+	if job.over:
+		print("FUZZ ", JSON.stringify(job.status()))
+	return job.over
+"""
+
+
+## The JSON after `mark` on every line of `text` that starts with it.
+func _marked_json(text: String, mark: String) -> Array:
+	var out: Array = []
+	for line in text.split("\n"):
+		if line.begins_with(mark):
+			out.append(JSON.parse_string(line.substr(mark.length())))
+	return out
+
+
+func _t_playtest_errors() -> bool:
+	print("[unit] v1.18 no_errors: which logged errors count, what makes two of them the same, and the verdict")
+	var at := func(text: String, line: int, type := "script") -> Dictionary:
+		return {"seq": line, "type": type, "rationale": text, "file": "core/variant.cpp", "line": 3, "function": "call",
+			"backtrace": "GDScript backtrace (most recent call first):\n    [0] _fire (res://player.gd:%d)\n    [1] _on_idle (res://addons/beckett/runtime/playtest_runner.gd:9)" % line}
+	var errors: Array = GameLogSink.errors_in([at.call("a print", 1, "print"), at.call("a warning", 2, "warning"), at.call("Enemy 41 is gone", 28),
+		{"seq": 4, "type": "error", "rationale": "Node not found: \"X\"", "file": "scene/main/node.cpp", "line": 9, "function": "get_node", "backtrace": "    [0] _eval (res://addons/beckett/runtime/invariants.gd:4)"}])
+	_ok(errors.size() == 1 and errors[0]["message"] == "Enemy 41 is gone" and errors[0]["where"] == "res://player.gd:28 in _fire" and not str(errors[0]["backtrace"]).contains("addons/beckett"),
+		"a print, a warning and an error of Beckett's own do not count; the game's is placed at its own script, without Beckett's frames: %s" % str(errors))
+	_ok(GameLogSink.signature(at.call("Enemy 41 is gone", 28)) == GameLogSink.signature(at.call("Enemy 7 is gone", 99)), "the same error with another number, on another line, is the same error")
+	_ok(GameLogSink.signature(at.call("Enemy 41 is gone", 28)) != GameLogSink.signature(at.call("Enemy 41 is lost", 28)), "...and another text is another")
+	_ok(GameLogSink.judge([], true, {})["status"] == "pass", "none logged: pass")
+	var bad: Dictionary = GameLogSink.judge(errors, true, {})
+	_ok(bad["status"] == "fail" and str(bad["detail"]).contains("Enemy 41 is gone (res://player.gd:28 in _fire)"), "one logged: fail, with the message and the place: %s" % bad["detail"])
+	_ok(GameLogSink.judge(errors, true, {"ignore": ["enemy"]})["status"] == "fail" and GameLogSink.judge(errors, true, {"ignore": ["Enemy 2 is gone"]})["status"] == "pass" and GameLogSink.judge(errors, true, {"ignore": ""})["status"] == "fail",
+		"ignore lets through what holds the text (numbers do not matter), and an empty text ignores nothing")
+	_ok(GameLogSink.judge([], false, {})["status"] == "skip", "an engine that hands over no errors (before 4.5) skips the assert, never passes it")
+	return true
+
+
+func _t_stand_ins() -> bool:
+	print("[unit] v1.18 stand-ins: what a game played in a process of its own calls in place of the outside, the clock and chance")
+	var S = load("res://addons/beckett/runtime/stand_ins.gd")
+	var wrong: Array = []
+	for row in [["OS.shell_open(url)", "_BeckettStandIn.shell_open(url)"], ["var c = OS . execute(p, [])", "var c = _BeckettStandIn.execute(p, [])"], ["OS.crash(\"x\")", ""], ["MyOS.execute(p)", ""],
+			["randomize()", "_BeckettStandIn.reseed()"], ["\trng.randomize()", "\t_BeckettStandIn.randomize_that(rng)"], ["self.deck.rng.randomize()", "_BeckettStandIn.randomize_that(self.deck.rng)"],
+			["\"\\trng.randomize()\"", ""], ["\"\\n\\tpeer.create_server(PORT)\"", ""],
+			["func randomize() -> void:", ""], ["re_randomize()", ""], ["RandomNumberGenerator.new()", "_BeckettStandIn.new_rng()"], ["var r: RandomNumberGenerator", ""],
+			["Time.get_ticks_msec() - t", "_BeckettStandIn.get_ticks_msec() - t"], ["Time.get_date_dict_from_system()", "_BeckettStandIn.get_date_dict_from_system()"], ["Time.get_date_dict_from_unix_time(0)", ""],
+			["FileAccess.open(p, FileAccess.WRITE)", "_BeckettStandIn.open_file(p, FileAccess.WRITE)"], ["FileAccess.open_encrypted(p)", ""], ["DirAccess.remove_absolute(p)", "_BeckettStandIn.remove_absolute(p)"],
+			["ResourceSaver.save(r, p)", "_BeckettStandIn.save_resource(r, p)"], ["ProjectSettings.save()", "_BeckettStandIn.save_settings()"], ["ResourceLoader.load_threaded_get(p)", "_BeckettStandIn.load_threaded_get(p)"],
+			["var err := peer.create_server(PORT, 16)", "var err := _BeckettStandIn.create_server(peer, PORT, 16)"], ["Net.enet_peer.create_client(ip, port)", "_BeckettStandIn.create_client(Net.enet_peer, ip, port)"], ["Net.create_server(PORT)", ""]]:
+		var want: String = row[1] if not str(row[1]).is_empty() else row[0]
+		if S.rewrite(row[0]) != want:
+			wrong.append("%s -> %s" % [row[0], S.rewrite(row[0])])
+	_ok(wrong.is_empty(), "each call goes to its stand-in, and what only looks like one is left alone%s" % ("" if wrong.is_empty() else ": " + str(wrong)))
+	_ok(S._inside("user://a/b.txt") == "user://a/b.txt" and S._inside("res://data/x.json") == "user://outside/res/data/x.json" and S._inside("C:\\x\\..\\y.txt") == "user://outside/C/x/_/y.txt", "a file written outside user:// goes to a folder inside it")
+	_rm_tree("user://outside")
+	var host := ENetMultiplayerPeer.new()
+	var guest := ENetMultiplayerPeer.new()
+	_ok(S.create_server(host, 7000, 2) == OK and S.create_client(guest, "example.com", 7000) == OK and host.host.get_local_port() == S._own(7000) and S._own(7000) != 7000 and S._own(99999) == 99999,
+		"a game hosts on a port of its own run (%d) and joins nobody else, and a port that is not valid stays that" % host.host.get_local_port())
+	host.close()
+	guest.close()
+	return true
+
+
+## The headless root was 64x64 whatever the project said, so a control placed by the window's size sat elsewhere than where
+## its click was recorded; and events of one frame went in in any order once there were more than 16 of them.
+func _t_headless_replay() -> bool:
+	print("[unit] v1.18 headless replays: the window has the project's size, and events that share a frame keep their order")
+	_rm_tree(_XF_DIR)
+	_wf(_XF_DIR + "/project.godot", _FR_PROJECT)
+	_put_runner(_XF_DIR)
+	_wf(_XF_DIR + "/click.gd", _FR_CLICK)
+	_wf(_XF_DIR + "/click.tscn", _ee_scene("click.gd"))
+	var click := {"scene": "res://click.tscn", "events": [{"type": "mouse_button", "button": 1, "position": [320, 180], "pressed": true, "f": 2}, {"type": "mouse_button", "button": 1, "position": [320, 180], "pressed": false, "f": 4}],
+		"asserts": [{"type": "expr", "condition": "clicks == 1"}]}
+	var typed: Array = []
+	for ch in "the quick brown fox jumps":
+		for down in [true, false]:
+			typed.append({"type": "key", "keycode": "", "unicode": ch, "pressed": down, "f": 5})
+	var ran := _ee_run_runner({"a_click": click, "b_typed": {"scene": "res://click.tscn", "events": typed, "asserts": [{"type": "node_state", "target": "Edit", "property": "text", "equals": "the quick brown fox jumps"}]}})
+	var good: bool = ran["code"] == 0 and str(ran["out"]).contains("2/2 suites passed")
+	_ok(good, "the runner: a click recorded on a button in the middle of a 640x360 window hits it, and 50 key events of one frame type the text they were%s" % ("" if good else ": " + str(ran["out"]).left(500).c_escape()))
+	var doc := click.duplicate(true)
+	doc["name"] = "click"
+	var exported := _xf_run(doc, "click")
+	_ok(exported["code"] == 0 and str((exported["result"] as Dictionary).get("verdict", "")) == "pass", "...and so does the exported test: %s" % str(exported["result"]))
+	_rm_tree(_XF_DIR)
+	return true
+
+
+func _t_fresh_runs() -> bool:
+	print("[unit] v1.18 a run in a process of its own: the same every time, with nothing kept and nothing touched, whatever the game does")
+	_rm_tree(_XF_DIR)
+	_wf(_XF_DIR + "/project.godot", _FR_PROJECT)
+	_put_runner(_XF_DIR)
+	for row in [["rolls", _FR_ROLLS], ["crash", _FR_CRASH], ["hang", _FR_HANG], ["quitter", _EE_QUITTER], ["error", _FR_ERROR]]:
+		_wf("%s/%s.gd" % [_XF_DIR, row[0]], row[1])
+		_wf("%s/%s.tscn" % [_XF_DIR, row[0]], _ee_scene("%s.gd" % row[0]))
+	_wf(_XF_DIR + "/probe.gd", _FR_PROBE)
+	var out: Array = []
+	OS.execute(OS.get_executable_path(), PackedStringArray(["--headless", "--path", ProjectSettings.globalize_path(_XF_DIR), "--script", "res://probe.gd"]), out, true)
+	var runs := _marked_json("\n".join(PackedStringArray(out)), "RUN ")
+	_ok(runs.size() == 5, "five runs came back%s" % ("" if runs.size() == 5 else ": " + str(out).left(600).c_escape()))
+	if runs.size() == 5:
+		var rolls := str(runs[0]["asserts"][-1]["detail"])
+		_ok(rolls.contains("2026-01-01T00:00:0") and rolls.contains("seen=false ran=-1") and str(runs[1]["asserts"][-1]["detail"]) == rolls, "twice the same numbers, clock and empty user://, and OS.execute ran nothing: %s" % rolls)
+		_ok(runs[2]["asserts"][0]["status"] == "fail" and str(runs[2]["asserts"][0]["detail"]).contains("the game crashed after frame"), "a crash fails the run: %s" % str(runs[2]["asserts"]))
+		_ok(runs[3]["asserts"][0]["status"] == "fail" and str(runs[3]["asserts"][0]["detail"]).contains("stopped responding after frame"), "a game stuck in a loop is found out, ended and fails the run: %s" % str(runs[3]["asserts"]))
+		_ok(runs[4]["asserts"][0]["status"] == "blocked" and str(runs[4]["asserts"][0]["detail"]).contains("the game quit at frame"), "a game that quits blocks the run: %s" % str(runs[4]["asserts"]))
+		_ok(runs.all(func(r: Dictionary) -> bool: return not r["left"] and r["why"] == ""), "none of them left its folder behind")
+	# --- the headless runner plays a suite with a seed that way, among others
+	var captures := ClassDB.class_exists("Logger")
+	var err := {"scene": "res://error.tscn", "events": [], "settle_frames": 30, "asserts": [{"type": "no_errors"}]}
+	var let_through := err.duplicate(true)
+	let_through["asserts"][0]["ignore"] = ["item 1 has no handler"]
+	var apart := err.duplicate(true)
+	apart["seed"] = 3
+	var ran := _ee_run_runner({"a_error": err, "b_let_through": let_through, "c_apart": apart})
+	var text := str(ran["out"])
+	if captures:
+		var good: bool = ran["code"] == 1 and text.contains("FAIL a_error") and text.contains("ok   b_let_through") and text.contains("FAIL c_apart") and text.contains("item 10 has no handler (res://error.gd:9 in _physics_process)") and text.contains("the game played all")
+		_ok(good, "no_errors fails a suite whose game logs an error, in the runner's own process and in one of its own, and lets through what it is told to%s" % ("" if good else ": " + text.left(900).c_escape()))
+	else:
+		_ok(ran["code"] == 0 and text.contains("no_errors skipped"), "no_errors is skipped on an engine that hands over no errors%s" % ("" if ran["code"] == 0 else ": " + text.left(900).c_escape()))
+	_rm_tree(_XF_DIR)
+	return true
+
+
+func _t_fuzz_cuts() -> bool:
+	print("[unit] v1.18 op=fuzz: cutting moves and waiting out of a case")
+	var Z = load("res://addons/beckett/tools/playtest_fuzz.gd")
+	var ev := func(f: int, u: int, what: String) -> Dictionary: return {"type": "key", "f": f, "u": u, "what": what}
+	var case := [ev.call(1, 1, "jump"), ev.call(5, 2, "type a"), ev.call(6, 1, "jump"), ev.call(6, 2, "type a"), ev.call(8, 3, "type b"), ev.call(9, 3, "type b"), ev.call(90, 4, "click A"), ev.call(130, 4, "click A")]
+	_ok(Z._units(case) == [1, 2, 3, 4], "its moves, by number")
+	_ok(Z._without(case, [[1], [3, 4]]).map(func(e: Dictionary) -> int: return e["f"]) == [5, 6], "whole moves are taken out, presses with their releases")
+	var sooner: Array = Z._sooner(case, [{"at": 1, "less": 3}, {"at": 6, "less": 80}])
+	_ok(sooner.map(func(e: Dictionary) -> int: return e["f"]) == [1, 2, 3, 3, 5, 6, 7, 47] and case[1]["f"] == 5, "a shorter gap moves everything after it up, in a copy")
+	_ok(Z._moves(case) == ["f1 jump", "f5 type ab", "f90 click A (held 40 frames)"], "in words: when, what, how long; typed characters in a row are one line: %s" % str(Z._moves(case)))
+	var press := func(f: int, u: int, what: String, down: bool) -> Dictionary: return {"f": f, "u": u, "what": what, "pressed": down}
+	_ok(Z._moves([press.call(1, 1, "click A", true), press.call(2, 1, "click A", false), press.call(3, 2, "click B", true), press.call(4, 3, "pause", true)]) == ["f1 click A", "f3 click B (still down at the end)", "f4 pause"], "...and what was still held at the end")
+	_ok(Z._whole({"a": [1.0, 2.5]}) == {"a": [1, 2.5]} and typeof(Z._whole(3.0)) == TYPE_INT, "a whole number in JSON is an int again")
+	var bug := {"events": case, "frame": 500}
+	Z._take(bug, case, 9)
+	_ok(bug["frame"] == 69 and bug["events"].size() == 6, "a case that broke at frame 9 loses what went in later, and the next one is played a second longer than that")
+	return true
+
+
+## The whole of it, on a game whose bug takes two presses in the right order: found, cut down, played again, saved as a suite
+## that fails with the bug and passes without it.
+func _t_fuzz_end_to_end() -> bool:
+	print("[unit] v1.18 op=fuzz finds a planted bug, cuts it down and saves a suite that guards the fix")
+	_rm_tree(_XF_DIR)
+	_wf(_XF_DIR + "/project.godot", _FR_PROJECT)
+	_put_runner(_XF_DIR)
+	_wf(_XF_DIR + "/game.gd", _FZ_GAME)
+	_wf(_XF_DIR + "/game.tscn", _ee_scene("game.gd"))
+	_wf(_XF_DIR + "/probe.gd", _FZ_PROBE)
+	var out: Array = []
+	OS.execute(OS.get_executable_path(), PackedStringArray(["--headless", "--path", ProjectSettings.globalize_path(_XF_DIR), "--script", "res://probe.gd"]), out, true)
+	var said := _marked_json("\n".join(PackedStringArray(out)), "FUZZ ")
+	var bugs: Array = said[0]["bugs"] if said.size() == 1 else []
+	_ok(bugs.size() == 1, "it found the bug%s" % ("" if bugs.size() == 1 else ": " + str(out).left(900).c_escape()))
+	if bugs.size() == 1:
+		var bug: Dictionary = bugs[0]
+		_ok(bug.get("invariant") == "score" and (bug["moves"] as Array).size() == 2 and str(bug["shrunk"]).ends_with(" moves to 2") and str(bug["moves"][0]).contains("A") and str(bug["moves"][1]).contains("C"), "the rule it breaks, and the two presses that take it there: %s (%s)" % [str(bug["moves"]), bug["shrunk"]])
+		_ok(bug["comes_back"] == "3 of 3 runs" and str(bug.get("suite", "")).begins_with("fuzz_game_"), "it came back every time, and is saved as %s" % str(bug.get("suite", bug.get("not_saved"))))
+		var play := func() -> Dictionary:
+			var o: Array = []
+			var code := OS.execute(OS.get_executable_path(), PackedStringArray(["--headless", "--path", ProjectSettings.globalize_path(_XF_DIR), "res://addons/beckett/runtime/playtest_runner.tscn"]), o, true)
+			return {"code": code, "out": "\n".join(PackedStringArray(o))}
+		var red: Dictionary = play.call()
+		_ok(red["code"] == 1 and str(red["out"]).contains("FAIL " + str(bug.get("suite"))) and str(red["out"]).contains("invariant score: violated"), "the suite fails while the bug is there%s" % ("" if red["code"] == 1 else ": " + str(red["out"]).left(500).c_escape()))
+		_wf(_XF_DIR + "/game.gd", _FZ_GAME.replace("score -= 1", "score += 1"))
+		var green: Dictionary = play.call()
+		_ok(green["code"] == 0 and str(green["out"]).contains("ok   " + str(bug.get("suite"))), "...and passes once it is fixed%s" % ("" if green["code"] == 0 else ": " + str(green["out"]).left(500).c_escape()))
+	_rm_tree(_XF_DIR)
+	return true
+
+
+func _t_playtest_fuzz_op() -> bool:
+	print("[unit] v1.18 playtest: op=fuzz and what it refuses, suites with a seed, no_errors in the running game")
+	var PT = load(_PLAYTEST_TOOLS_PATH)
+	var sb := _SeqBridge.new()
+	var pt = _pt_with(sb)
+	pt.repeat_cap_ms = 600000  # on a busy machine one process of its own took over 20 s, and op=repeat rightly stopped after it
+	var made_dir := not DirAccess.dir_exists_absolute(_PT_DIR)
+	var scene := "res://tests/fixtures/smoke_scene.tscn"
+	# --- op=fuzz: what does not start a job
+	var refusals := [[{"scene": "res://zz_gone.tscn"}, "does not exist"], [{"scene": scene, "seconds": 2}, "seconds"], [{"scene": scene, "invariants": [{"name": "typo", "expr": "health >"}]}, "does not parse"], [{"job_id": "fuzz-9"}, "there is no job 'fuzz-9'"], [{"cancel": true}, "there is no job"]]
+	for row in refusals:
+		var args: Dictionary = row[0].duplicate()
+		args["op"] = "fuzz"
+		var refused := str(pt._playtest(args).get("error", ""))
+		_ok(refused.begins_with("op=fuzz: ") and refused.contains(row[1]) and pt._job == null, "op=fuzz %s is refused, and starts nothing: %s" % [str(row[0]), refused.left(140)])
+	# --- a suite with a seed is played in a process of its own: with no game connected, and never touching one that is
+	sb.connected = false
+	var name := "zz_unit_seeded"
+	var seeded := {"name": name, "schema_version": 3, "scene": scene, "seed": 4, "events": [], "settle_frames": 5, "asserts": [{"type": "expr", "condition": "true"}], "found_by": {"moves": ["f1 click \"Buy\" at Shop/Buy"]}}
+	pt._store(name, seeded)
+	var ran: Dictionary = pt._playtest({"op": "run", "name": name, "report": true})
+	var j: Dictionary = ran.get("json", {})
+	_ok(j.get("verdict") == "pass" and j.get("mode") == "own process" and int(j.get("passed", 0)) == 2 and str(j.get("note", "")).contains("report does nothing here") and not j.has("moves") and sb.sent.is_empty(), "op=run plays it with no game running, and says what it did not do: %s" % str(ran).left(400))
+	seeded["asserts"] = [{"type": "expr", "condition": "false"}]
+	pt._store(name, seeded)
+	var red: Dictionary = (pt._playtest({"op": "run", "name": name}) as Dictionary).get("json", {})
+	_ok(red.get("verdict") == "fail" and red.get("moves") == ["f1 click \"Buy\" at Shop/Buy"], "...and one that fails comes with the moves that break the game")
+	var rep: Dictionary = (pt._playtest({"op": "repeat", "name": name, "n": 2}) as Dictionary).get("json", {})
+	_ok(int(rep.get("runs", 0)) == 2 and rep.get("outcomes") == ["fail", "fail"] and str(rep.get("reset", "")).contains("process of its own") and sb.sent.is_empty(), "op=repeat too, with nothing to restart: %s" % str(rep.get("outcomes")))
+	for op in ["mutate", "export_gd"]:
+		_ok(str(pt._playtest({"op": op, "name": name}).get("error", "")).contains("has a seed"), "op=%s refuses it, and says why" % op)
+	# --- no_errors in the running game: only what was logged since the run began counts
+	_ok(PT.schema_for([], [], [{"type": "no_errors"}]) == 3, "a suite with a no_errors assert is schema 3: an older Beckett would pass it without looking")
+	sb.connected = true
+	var old := {"seq": 5.0, "type": "script", "rationale": "an old one", "file": "res://a.gd", "line": 3.0, "function": "f", "backtrace": ""}
+	var new := {"seq": 6.0, "type": "script", "rationale": "a new one", "file": "res://a.gd", "line": 4.0, "function": "g", "backtrace": ""}
+	var live := "zz_unit_no_errors"
+	pt._store(live, {"name": live, "scene": scene, "schema_version": 3, "events": [{"type": "key", "keycode": "Right", "pressed": true, "f": 3}], "asserts": [{"type": "no_errors"}]})
+	for row in [[[old], "pass"], [[old, new], "fail"]]:
+		sb.replies = {"logs": [{"ok": true, "entries": [old], "capture_active": true}, {"ok": true, "entries": row[0], "capture_active": true}], "replay_open": {"ok": true, "end_frame": 3}, "replay_status": {"ok": true, "replaying": false, "injected": 1, "frames": 5, "perf": {}}, "tc_freeze": {"ok": true}}
+		var got: Dictionary = (pt._playtest({"op": "run", "name": live}) as Dictionary).get("json", {})
+		var a: Dictionary = got["asserts"][0] if got.get("asserts") is Array and not (got["asserts"] as Array).is_empty() else {}
+		_ok(a.get("status") == row[1] and a.get("type") == "no_errors" and (row[1] == "pass" or str(a.get("detail", "")).contains("a new one (res://a.gd:4 in g)")), "in the running game, with %d in its log: %s (%s)" % [row[0].size(), str(a.get("status")), str(a.get("detail"))])
+	_pt_cleanup([name, live], made_dir)
+	# --- the surface
+	var reg = Registry.new()
+	pt._register(reg)
+	var spec: Dictionary = reg.get_tool("playtest")
+	var props: Dictionary = (spec["input_schema"] as Dictionary)["properties"]
+	_ok(str(spec["description"]).contains("fuzz") and str(props["op"]["description"]).contains("fuzz") and props.has("seconds") and props.has("seed") and props.has("avoid") and props.has("job_id") and props.has("cancel") and str(props["asserts"]["description"]).contains("no_errors"), "the description, the ops and the arguments name it")
+	for needle in ["FUZZ (1.18)", "comes_back", "not_pressed", "errors_with_no_input", "job_id", "own process", "no_errors", "C#", "4.5+", "user://"]:
+		_ok(str(spec["help"]).contains(needle), "help(playtest) documents %s" % needle)
+	return true
+
+
+# ---------------------------------------------------------------- op=reach (v1.18)
+
+class _GoalProbe extends Node:
+	var won := false
+	var hp := 3
+	var x := 10.5
+	var door := "shut"
+	var pose := &"idle"
+	var at := Vector2(3, 0)
+
+
+func _t_goals() -> bool:
+	print("[unit] v1.18 goals: what may be one, when it is met, how far off it is, and what tells two places apart")
+	var G = load("res://addons/beckett/runtime/goal.gd")
+	for row in [[null, "pass goal: a GDScript boolean"], ["  ", "pass goal"], [7, "pass goal"], ["won >", "the goal does not parse"], ["str_to_var(door)", "the goal: "], ["x > 1" + " and x > 1".repeat(400), "the goal is "], ["won and x > 3", ""]]:
+		var why: String = G.problem(row[0])
+		_ok(why.begins_with(row[1]) and why.is_empty() == str(row[1]).is_empty() and not why.contains("invariant"), "%s: %s" % [str(row[0]).left(30), "fine" if why.is_empty() else why.left(120)])
+	var n := _GoalProbe.new()
+	var rows := {"won": 1.0, "not won": 0.0, "x > 13": 0.714, "x >= 13": 0.714, "x < 9": 0.6, "x > 3": 0.0, "hp == 3": 0.0, "hp == 5": 0.667, "hp != 3": 0.5, "door == 'open'": 1.0, "door != 'open'": 0.0,
+		"won and x > 13": 1.714, "won or x > 13": 0.714, "(won or x > 13) and hp == 5": 1.381, "not (won and x > 13)": 0.0, "get_node('Gone').x > 3": 1.0,
+		"pose == 'idle'": 0.0, "pose != 'idle'": 1.0, "at > Vector2(9, 0)": 1.0, "at != Vector2(3, 0)": 1.0, "at == Vector2(3, 0)": 0.0, "get_node_or_null('Gone') == null": 0.0, "won == null": 1.0}
+	for src in rows:
+		var goal = G.new(src)
+		var gap: float = goal.gap(n)
+		_ok(absf(gap - rows[src]) < 0.001 and goal.met(n) == (rows[src] == 0.0) and goal.missing(n).is_empty() == goal.met(n), "%s: %.3f off%s" % [src, gap, "" if goal.met(n) else ", for " + str(goal.missing(n))])
+	n.x = 12.0
+	_ok(G.new("x > 13").gap(n) < 0.7, "nearer is less")
+	_ok(G.new("won and x > 13 and hp == 5").missing(n) == ["won", "x > 13 (it was %s)" % str(12.0), "hp == 5 (it was 3)"], "what is missing, with the values it read")
+	_ok(G.new("won and x > 13 and hp == 5 and door == 'open'").facts(n) == [false, 3, "shut"], "the yes/no answers, whole numbers and texts it reads tell places apart, a position does not")
+	var lost = G.new("get_node('Gone').x > 3")
+	_ok(not lost.met(n) and lost.evaluated == 0 and not str(lost.error).is_empty(), "a goal that names a node which is not there is not met, and says so: %s" % lost.error)
+	n.free()
+	return true
+
+
+func _t_reach_cuts() -> bool:
+	print("[unit] v1.18 op=reach: what an input does to the player, and leaving detours out of a way")
+	var R = load("res://addons/beckett/tools/playtest_reach.gd")
+	# --- what an input does: rows of [gap, does it stand, scene, facts, x, y], every fourth frame
+	var walk := func(at: Callable) -> Array: return range(11).map(func(i: int) -> Array: return [1.0, at.call(i).y == 0.0, "s", "[]", at.call(i).x, at.call(i).y])
+	var none: Array = walk.call(func(_i: int) -> Vector2: return Vector2.ZERO)
+	var right: Array = walk.call(func(i: int) -> Vector2: return Vector2(20 * i, 0))
+	var dash: Array = walk.call(func(i: int) -> Vector2: return Vector2(50 if i > 0 else 0, 0))
+	var jump: Array = walk.call(func(i: int) -> Vector2: return Vector2(0, [0, -20, -35, -45, -50, -45, -35, -20, 0, 0, 0][i]))
+	_ok(R._moves_it(none, right) and not R._moves_it(none, dash) and not R._moves_it(none, jump) and not R._moves_it(none, none), "it moves the player when it gets further the longer it is held: no dash, no jump")
+	var drop: Array = walk.call(func(i: int) -> Vector2: return Vector2(0, 5 * i * i))
+	var above := func(rows: Array) -> Array: return rows.map(func(r: Array) -> Array: return [r[0], false] + r.slice(2))
+	_ok(not R._moves_it(drop, jump) and R._moves_it(above.call(none), above.call(right)), "...a jump off a platform that falls away is no walk either, and seen from above nothing ever stands")
+	var left: Array = walk.call(func(i: int) -> Vector2: return Vector2(-20 * i, 0))
+	_ok(not R._moves_it(right, none) and not R._steps_it(right, none) and R._moves_it(right, left), "...nor is what stops one that is on the move, a pause, but what turns it round is")
+	var slides: Array = walk.call(func(i: int) -> Vector2: return Vector2(30.0 * (1.0 - pow(0.7, i)), 0))
+	var cut_off := func(facts: String) -> Array: return walk.call(func(i: int) -> Vector2: return Vector2(mini(i, 1) * 9, 0)).map(func(r: Array) -> Array: return r.slice(0, 3) + [facts] + r.slice(4))
+	_ok(R._moves_it(slides, cut_off.call("[]")) and not R._moves_it(slides, cut_off.call("[] stopped")) and not R._steps_it(slides, cut_off.call("[] stopped")), "...a pause while it was still sliding got it a little further, and is no way to move it")
+	var gone: Array = right.map(func(r: Array) -> Array: return r.slice(0, 2) + ["next"] + r.slice(3))
+	_ok(not R._moves_it(none, gone) and not R._steps_it(none, gone) and R._steps_it(none, dash) and not R._steps_it(none, jump), "...nor is a door to another scene; a dash does get it somewhere")
+	var out_of_3d := func(rows: Array, from: int) -> Array: return range(rows.size()).map(func(i: int) -> Array: return rows[i] + [7.0] if i < from else rows[i].slice(0, 2) + ["next"] + rows[i].slice(3))
+	_ok(not R._moves_it(out_of_3d.call(none, 6), out_of_3d.call(right, 4)) and not R._steps_it(out_of_3d.call(none, 6), out_of_3d.call(right, 4)), "...nor is a 3D scene that is over after a while in any case, and sooner with the input")
+	_ok(R._lifts_it(none, jump) and not R._lifts_it(none, right) and not R._lifts_it(jump, none), "...and a jump takes it up off the floor")
+	# --- where it starts there is a wall on the left, further on there is none
+	var asker = R.new()
+	asker._opts = {"avoid": ["F9"]}
+	var place := func(x: int) -> Dictionary: return {"f": 0, "at": ["s", "[]", float(x), 0.0]}
+	var tell := func(does: Dictionary) -> void:
+		while not asker._asks.is_empty():
+			var ask: Dictionary = asker._asks.pop_front()
+			var t: Array = does.get(ask["press"], none)
+			asker._answer({"ask": ask, "press": ask["press"]}, {"ended": "over" if ask["press"] == ["key R"] else "end", "trace": t.map(func(r: Array) -> Array: return [0] + r)})
+	asker._ask(place.call(0), ["left", "right", "jump", "look", "key R", "key F9"])
+	var d: Dictionary = asker._does["s"]
+	tell.call({["jump"]: jump, ["key R"]: none})
+	_ok(d["moves"].is_empty() and d["acts"] == ["jump"] and d["hops"] == ["jump"] and d["ends"].is_empty() and d["again"] == 120, "nothing moves it on the title: all of it is asked again later, and what ended that ends nothing yet: %s" % str(d).left(300))
+	_ok(asker._said_inputs() == {"s": {"do something else": ["jump"]}}, "...and it does not say that nothing moves it, only what it knows by then: %s" % str(asker._said_inputs()))
+	asker._ask(place.call(100), [])
+	tell.call({["jump"]: jump, ["right"]: right, ["right", "left"]: none, ["right", "look"]: right, ["right", "key R"]: right})
+	_ok(d["moves"] == ["right"] and d["acts"] == ["jump", "left"] and d["ends"] == ["R"] and d["again"] == 0 and not d["inputs"].has("key F9"), "beside a wall only one way moves it, the other one does something: that is asked about at other places: %s" % str(d).left(300))
+	asker._ask(place.call(300), [])
+	_ok(asker._asks.map(func(q: Dictionary) -> Array: return q["press"]) == [[], ["jump"], ["left"]], "...and nothing else is")
+	tell.call({["jump"]: jump, ["left"]: right.map(func(r: Array) -> Array: return r.slice(0, 4) + [-r[4], r[5]])})
+	for i in 5:
+		if d["again"] == 0:
+			asker._ask(place.call(400 + i), [])
+			tell.call({["jump"]: jump})
+	_ok(d["moves"] == ["right", "left"] and d["acts"] == ["jump"] and d["more"] == 0 and d["again"] > 1 << 20, "where there is room both ways do, and after three places with nothing new it is not asked any more: %s" % str(d).left(300))
+	d["acts"] = ["dash", "jump"]
+	asker._ask(place.call(500), [])
+	var rounds := 0
+	while not asker._asks.is_empty() and rounds < 50:
+		var ask: Dictionary = asker._asks.pop_front()
+		asker._gone({"ended": "lost"}, {"came": 0, "given": 1, "from": {0: {"ask": ask, "press": ask["press"]}}})
+		rounds += 1
+	_ok(rounds == 9 and d["open"] == 0 and d["moves"] == ["right", "left"] and d["acts"] == ["dash", "jump"], "a place the game does not come to again is given up after three times, and nothing is made of it: %d tries, %s" % [rounds, d["acts"]])
+	asker._does.clear()
+	asker._ask(place.call(0), ["left", "right", "jump", "key R"])
+	tell.call({["left"]: dash, ["right"]: dash, ["jump"]: jump, ["key R"]: none})
+	_ok(asker._said_inputs() == {"s": {"move the player": ["left", "right"], "do something else": ["jump"], "left alone, for they end it": ["R"]}}, "on a grid a press is one step however long it is held, and that moves the player as well: %s" % str(asker._said_inputs()))
+	# --- a screen of buttons the code made: the engine names them, with another number every time
+	var looker = load("res://addons/beckett/runtime/reach_player.gd").new()
+	looker._root = root
+	await process_frame  # nothing is visible before the first one
+	var names: Array = []
+	var screen := func(text: String) -> int:
+		var b := Button.new()
+		b.text = text
+		root.add_child(b)
+		names.append(str(b.name))
+		var out: int = looker._on_screen()
+		b.free()
+		return out
+	var brain := Node.new()
+	brain.name = "Brain"
+	root.add_child(brain)
+	looker._named = "Brain"
+	_ok(looker._player(root, 0) == null and looker.followed.is_empty(), "player= names a node that is nowhere: there is no player, and no error")
+	brain.free()
+	_ok(screen.call("SKIP 3") == screen.call("SKIP 2") and screen.call("SKIP 1") != screen.call("BACK") and names[0] != names[1], "a button is the same one in the next life, though the engine gives it another name: %s" % str(names))
+	# --- a player the game has stopped (a pause menu, a dialog) stands at no place: there is nothing to learn there, and nowhere to go on from
+	var walker := Node2D.new()
+	root.add_child(walker)
+	looker._who = walker
+	looker._goal = load("res://addons/beckett/runtime/goal.gd").new("visible")
+	looker._size = 1.0
+	looker.look(walker, 0)
+	walker.process_mode = Node.PROCESS_MODE_DISABLED
+	looker.look(walker, 4)
+	looker._ran = false
+	looker.look(walker, 8)
+	walker.free()
+	_ok(looker.trace.map(func(t: Array) -> String: return t[4]) == ["[true]", "[true] stopped", "[true]"], "it is written down that the game does not run the player any more, but not of one it never ran, for another node moves that: %s" % str(looker.trace))
+	var learner = R.new()
+	learner._opts = {"avoid": []}
+	learner._size = 1.0
+	learner._learn({"trace": [[0, 1.0, true, "s", "[] stopped", 0.0, 0.0], [4, 1.0, true, "s", "[]", 0.0, 0.0], [8, 1.0, true, "s", "[]", 9.0, 0.0], [12, 1.0, true, "s", "[] stopped", 9.0, 0.0]], "player": "P", "errors": [], "events": "[]", "nearest": {"gap": 1.0}, "inputs": ["right"]}, {"n": 1, "taste": 0})
+	_ok(learner._places.size() == 2 and learner._does["s"]["place"]["f"] == 4 and learner._asks.size() == 2, "...and the first place the inputs are asked about at is one where it runs: %s" % str(learner._places.keys()))
+	# --- an input asked about where a try had come to: a move of its own, not a part of the first one of that try
+	var asked = load("res://addons/beckett/runtime/reach_player.gd").new()
+	asked.begin(self, {"case": JSON.stringify([{"f": 0, "u": 1, "what": "ui_left", "type": "action", "action": "ui_left", "pressed": true}, {"f": 90, "u": 1, "what": "ui_left", "type": "action", "action": "ui_left", "pressed": false}]), "from": 44, "press": ["ui_right"], "seed": 1, "goal": "true", "player": "", "size": 1.0})
+	_ok(asked._due.map(func(e: Dictionary) -> Array: return [int(e["f"]), int(e["u"]), e["what"], e["pressed"]]) == [[0, 1, "ui_left", true], [44, 1, "ui_left", false], [44, 3, "ui_right", true], [84, 3, "ui_right", false]], "asked about at frame 44: what was down is let go, and the input is a move of its own: %s" % str(asked._due))
+	# --- does it need a floor? rows of [frame, gap, does it stand, scene, facts, x, y]
+	var rows := func(stands: Array, xs: Array) -> Array: return range(xs.size()).map(func(i: int) -> Array: return [4 * i, 1.0, stands[i % stands.size()], "s", "[]", float(xs[i]), 0.0])
+	_ok(R._rested(rows.call([true], [0, 0, 0, 5, 9, 9, 12])) == 2 and R._rested(rows.call([false], [0, 0, 0, 5, 9, 9, 12])) == -2, "it came to rest twice, on a floor or on nothing")
+	_ok(R._rested([[0, 1.0, false, "s", "[]", 5.0, 0.0], [4, 1.0, false, "s", "[] stopped", 5.0, 0.0], [8, 1.0, false, "s", "[] stopped", 5.0, 0.0], [12, 1.0, false, "s", "[]", 9.0, 0.0]]) == 0, "a pause in the middle of a jump is no rest")
+	_ok(R._rested(rows.call([false], [0, 5, 9, 9, 9, 9, 9])) == 0 and R._rested([[0, 1.0, false, "s", "[]"], [4, 1.0, false, "s", "[]"]]) == 0, "one that never goes on again is dead or paused, and no player is no rest")
+	# --- detours: rows of [frame, gap, does it stand, scene, facts, x, y]
+	var job = R.new()
+	var trace := func(xs: Array, stands := true) -> Array: return range(xs.size()).map(func(i: int) -> Array: return [4 * i, 1.0, stands, "s", "[]", float(xs[i]), 0.0])
+	var there_and_back: Array = trace.call([0, 0, 10, 20, 10, 0, 10, 20, 30])
+	var tried := {}
+	var first: Array = job._loops(there_and_back, 1.0, tried)
+	_ok(first.size() == 1 and first[0].slice(0, 2) == [0, 20], "a way that comes back to where it was goes round in a loop: the longest first, and none across it: %s" % str(first))
+	var offered := first.size()
+	while true:
+		var more: Array = job._loops(there_and_back, 1.0, tried)
+		if more.is_empty() or offered > 20:
+			break
+		offered += more.size()
+	_ok(offered <= tried.size() + 1 and offered < 10, "...then the shorter ones, each once: %d" % offered)
+	_ok(job._loops(trace.call([0, 10, 0], false), 1.0, {}).is_empty() and job._loops(trace.call([0, 10, 20, 30]), 1.0, {}).is_empty(), "in the air it is not the same place twice, and a way that never comes back has none")
+	_ok(job._loops(trace.call([0, 10, 20, 30]), 100.0, {}).size() == 1, "with a grain as coarse as that it has never left")
+	job._opts = {"scene": "res://s.tscn", "goal": "won", "player": "", "seed": 1, "avoid": []}
+	job._before = [{"f": 3, "u": 1, "what": "jump"}, {"f": 9, "u": 1, "what": "jump"}]
+	var handed: Array = job._hand_out()
+	_ok(handed[0]["from"] == 1 << 30 and handed[0]["look"] == 0 and handed[0]["frames"] == 129 and JSON.parse_string(handed[0]["case"]).size() == 2 and job._before.is_empty() and handed[1].has("old"), "the way saved before is played first and as it is, and every place on it is written down, to go on from: %s" % str(handed[0]).left(200))
+	var ev := func(f: int, u: int, what: String, down: bool) -> Dictionary: return {"type": "action", "action": what, "pressed": down, "f": f, "u": u, "what": what}
+	var way := [ev.call(0, 1, "right", true), ev.call(10, 2, "jump", true), ev.call(12, 2, "jump", false), ev.call(15, 4, "down", true), ev.call(30, 1, "right", false), ev.call(35, 3, "left", true), ev.call(38, 3, "left", false), ev.call(40, 4, "down", false)]
+	var frames := func(events: Array) -> Array: return events.map(func(e: Dictionary) -> Array: return [e["f"], e["u"], e["pressed"]])
+	_ok(frames.call(R._shortcut(way, [[8, 20]])) == [[0, 1, true], [8, 4, true], [18, 1, false], [23, 3, true], [26, 3, false], [28, 4, false]], "without the loop: a move inside it is gone, one that begins in it begins where it did, and the rest comes that much sooner: %s" % str(frames.call(R._shortcut(way, [[8, 20]]))))
+	_ok(frames.call(R._shortcut(way, [[8, 14], [32, 39]])) == [[0, 1, true], [9, 4, true], [24, 1, false], [27, 4, false]] and way[1]["f"] == 10, "two loops at once, in a copy: %s" % str(frames.call(R._shortcut(way, [[8, 14], [32, 39]]))))
+	_ok(frames.call(R._less(way, [[3], [8, 20, "a spot"]])) == [[0, 1, true], [8, 4, true], [18, 1, false], [28, 4, false]], "a move and a loop at once: %s" % str(frames.call(R._less(way, [[3], [8, 20, "a spot"]]))))
+	_ok(R._saved_way(way, ["F9"]) == way and R._saved_way(way, ["jump"]) == [] and R._saved_way([{"f": 1}], []) == [] and R._saved_way(null, []) == [], "a saved way is played again, but not when it presses what is to be left alone now, or is no way any more")
+	# --- the same input again
+	var taps := [ev.call(0, 1, "right", true), ev.call(5, 1, "right", false), ev.call(7, 2, "jump", true), ev.call(8, 3, "right", true), ev.call(20, 3, "right", false), ev.call(21, 2, "jump", false), ev.call(22, 4, "right", true), ev.call(30, 4, "right", false)]
+	_ok(R._pairs(taps) == [[1, 3], [3, 4]] and frames.call(R._joined(taps, [[1, 3]])) == [[0, 1, true], [7, 2, true], [20, 1, false], [21, 2, false], [22, 4, true], [30, 4, false]], "a key let go and pressed again can stay down: %s" % str(R._pairs(taps)))
+	_ok(frames.call(R._joined(taps, R._pairs(taps))) == [[0, 1, true], [7, 2, true], [21, 2, false], [30, 1, false]], "...all the way")
+	_ok(R._by_input([{"u": 1, "what": "click at (3, 4)"}, {"u": 1, "what": "click at (3, 4)"}, {"u": 2, "what": "drag (1, 2) to (3, 4)"}, {"u": 3, "what": "click at (9, 9)"}, {"u": 4, "what": "jump"}]) == [[1, 1, 3], [2], [4]], "the moves of each input, whatever they were aimed at")
+	_ok(R.suite_name("res://levels/Level 2.tscn", "won") == "reach_level_2_" + "res://levels/Level 2.tscnwon".md5_text().left(4) and R.suite_name("res://a/level.tscn", "won") != R.suite_name("res://b/level.tscn", "won"), "the suite is named after the scene and the goal, and a level.tscn in another folder is another scene: %s" % R.suite_name("res://levels/Level 2.tscn", "won"))
+	var slow_opts := {"scene": "res://s.tscn", "goal": "won", "player": "", "seed": 1, "avoid": [], "seconds": 5}
+	# --- a fight, where every cut makes it go another way: one in three does not get there, and only the first of its 120 moves has to stay
+	var fight: RefCounted = _gd_compile(_FIGHT_REACH).new()
+	fight._opts = slow_opts
+	fight._size = 1.0
+	var fought := {"events": range(240).map(func(i: int) -> Dictionary: return ev.call(4 * i, i / 2, "key %d" % (i / 2), i % 2 == 0)), "frame": 1000, "ended": "goal", "signature": "goal", "seed": 1, "ignore": [], "moves_found": 120}
+	await fight._shorten(fought)
+	_ok(R._units(fought["events"]).size() <= 3 and fight.played < 150, "big lots go in with the loops, so a long fight is cut down before the time is up: 120 moves to %d in %d tries" % [R._units(fought["events"]).size(), fight.played])
+	# --- once the time is up, or the job was ended, no more loops are tried
+	var slow: RefCounted = _gd_compile(_LOOPS_REACH).new()
+	slow._opts = slow_opts
+	slow._size = 1.0
+	await slow._shorten({"events": way, "frame": 900, "ended": "goal", "signature": "goal", "seed": 1, "ignore": [], "moves_found": 4})
+	_ok(slow.asked < 10, "a job that is ended while it leaves loops out stops there: %d rounds" % slow.asked)
+	return true
+
+
+const _FIGHT_REACH := """extends "res://addons/beckett/tools/playtest_reach.gd"
+
+var played := 0
+
+static func _by_input(_events: Array) -> Array:
+	return []
+
+func _lives_of(_way: Dictionary, cases: Array, _until: int) -> Array:
+	played += cases.size()
+	return cases.map(func(c: Array) -> Dictionary:
+		var chance: int = c.reduce(func(sum: int, e: Dictionary) -> int: return (sum * 31 + e["u"]) % 1000003, 7) % 3
+		return {"signature": "goal", "frame": 900, "trace": range(int(c[-1]["f"]) / 4).map(func(i: int) -> Array: return [4 * i, 1.0, true, "s", "[]", float(i % 7) * 10.0, 0.0])} if c.any(func(e: Dictionary) -> bool: return e["u"] == 0) and (chance > 0 or c.size() == 240) else {"frame": -1, "trace": []})
+"""
+
+
+## op=reach on a way that goes to and fro all the time, ended soon after it has begun to leave that out. (These three are text:
+## a class that extends what Lite does not have would keep this whole file from loading there.)
+const _LOOPS_REACH := """extends "res://addons/beckett/tools/playtest_reach.gd"
+
+var asked := 0
+
+func _lives_of(_way: Dictionary, cases: Array, _until: int) -> Array:
+	asked += 1
+	_cancelled = asked > 2
+	return cases.map(func(_c: Array) -> Dictionary: return {"frame": -1, "trace": range(200).map(func(i: int) -> Array: return [4 * i, 1.0, true, "s", "[]", float(i % 7) * 10.0, 0.0])})
+"""
+
+
+## op=reach and op=fuzz with the games left out, ended (or not) while they do `ended_in`.
+const _ENDED_REACH := """extends "res://addons/beckett/tools/playtest_reach.gd"
+
+var ended_in := ""
+var shorter := 1
+
+func _at(step: String) -> bool:
+	_cancelled = _cancelled or ended_in == step
+	return not _cancelled
+
+func _alone_first() -> Dictionary:
+	return {"ended": "end"}
+
+func _search() -> Dictionary:
+	return {"events": range(3).map(func(i: int) -> Dictionary: return {"f": i, "u": i, "what": "jump", "type": "action", "action": "jump", "pressed": true}), "frame": 9, "ended": "goal", "signature": "goal", "message": "won", "seed": 1, "ignore": [], "old": false, "moves_found": 3}
+
+func _comes_back(_way: Dictionary) -> bool:
+	return _at("coming back")
+
+func _shorten(way: Dictionary) -> void:
+	way["events"] = way["events"].slice(0, shorter)
+	_at("making it shorter")
+
+func _confirm(suite: Dictionary, _status: String) -> Dictionary:
+	return {"comes_back": "3 of 3 runs", "suite": suite["name"]} if _at("playing it again") else {}
+"""
+
+
+const _ENDED_FUZZ := """extends "res://addons/beckett/tools/playtest_fuzz.gd"
+
+func _alone_first() -> Dictionary:
+	return {"ended": "end"}
+
+func _explore() -> Dictionary:
+	return {"events": range(3).map(func(i: int) -> Dictionary: return {"f": i, "u": i, "what": "jump", "type": "action", "action": "jump", "pressed": true}), "frame": 9, "ended": "failure", "signature": "rule: hp", "failure": {"kind": "rule", "name": "hp", "message": "hp is -1"}, "message": "hp is -1", "seed": 1, "ignore": []}
+
+func _play(jobs: Array, _until := 0, _hang_ms := 0) -> Array:
+	_cancelled = true
+	return jobs.map(func(_j: Dictionary) -> Dictionary: return {"ended": "none"})
+"""
+
+
+func _t_jobs_ended() -> bool:
+	print("[unit] v1.18 op=reach and op=fuzz ended in the middle keep what they had found, and what needs no input is not saved")
+	var saved := {}
+	var save := func(n: String, suite: Dictionary) -> String:
+		saved[n] = suite["events"].size()
+		return ""
+	var opts := {"scene": "res://s.tscn", "goal": "won", "player": "Brain", "seed": 1, "seconds": 5, "invariants": [{"name": "hp", "expr": "hp >= 0"}], "avoid": []}
+	var ended: GDScript = _gd_compile(_ENDED_REACH)
+	var name: String = ended.suite_name("res://s.tscn", "won")
+	for row in [["", 1, {}, true, "3 moves to 1"], ["coming back", 1, {}, false, "3 moves, as it was found"], ["making it shorter", 1, {name: 3}, true, "3 moves, as it was found"], ["playing it again", 1, {name: 1}, true, "3 moves to 1"], ["", 0, {}, false, "3 moves to 0"]]:
+		saved.clear()
+		var job: RefCounted = ended.new()
+		job._opts = opts.duplicate(true)
+		job._save = save
+		job.ended_in = row[0]
+		job.shorter = row[1]
+		await job._work()
+		job.over = true
+		var said: Dictionary = job.status()
+		_ok(saved == row[2] and said["reached"] == true and said.has("suite") == row[3] and said["shrunk"] == row[4] and said.has("not_saved") == (row[0] == "coming back") and str(said["notes"]).contains("nothing was saved") == (row[1] == 0) and str(said["notes"]).contains("player=Brain names no node with a position"), "ended while %s, %d moves left: %s" % ["nothing" if row[0].is_empty() else row[0], row[1], str(said).left(330)])
+	var fuzz: RefCounted = _gd_compile(_ENDED_FUZZ).new()
+	fuzz._opts = opts.duplicate(true)
+	fuzz._save = save
+	saved.clear()
+	await fuzz._work()
+	_ok(saved.values() == [3] and fuzz._bugs.size() == 1 and fuzz._bugs[0].get("suite") == saved.keys()[0] and not fuzz._bugs[0].has("comes_back") and str(fuzz._bugs[0]["shrunk"]).begins_with("3 moves to 3 (out of time"), "op=fuzz ended while it cuts a bug down keeps that as it is: %s" % str(fuzz._bugs))
+	return true
+
+
+## The key lies to the left, the way out to the right behind a step (how far along, how high), and it opens to who has the key.
+const _RC_LEVEL := """extends Node2D
+
+const STEP := Vector2(200, 60)
+var has_key := false
+
+
+func _ready() -> void:
+	for r in [Rect2(-300, 300, 1200, 40), Rect2(STEP.x, 300 - STEP.y, 40, STEP.y), Rect2(-320, 0, 20, 340)]:
+		var body := StaticBody2D.new()
+		add_child(body)
+		body.position = r.get_center()
+		body.add_child(CollisionShape2D.new())
+		body.get_child(0).shape = RectangleShape2D.new()
+		body.get_child(0).shape.size = r.size
+	var player := CharacterBody2D.new()
+	player.name = "Player"
+	player.set_script(load("res://hero.gd"))
+	player.position = Vector2(0, 280)
+	player.add_child(CollisionShape2D.new())
+	player.get_child(0).shape = RectangleShape2D.new()
+	player.get_child(0).shape.size = Vector2(20, 40)
+	add_child(player)
+
+
+func _physics_process(_delta: float) -> void:
+	has_key = has_key or get_node("Player").position.x < -200
+"""
+## It walks only after its first jump, as in a game that shows its title first: no input moves it where it starts.
+const _RC_HERO := """extends CharacterBody2D
+
+var awake := false
+
+
+func _physics_process(delta: float) -> void:
+	velocity.y += 980.0 * delta
+	if is_on_floor() and Input.is_action_just_pressed("ui_accept"):
+		velocity.y = -450.0
+		awake = true
+	velocity.x = Input.get_axis("ui_left", "ui_right") * 300.0 if awake else 0.0
+	move_and_slide()
+"""
+const _RC_GOAL := "has_key and get_node('Player').position.x > 560"
+## What a game leaves behind that the next one in the same process would find: a counter in a static variable (put back), and
+## one on the root (not put back: op=reach has to notice).
+const _RC_COUNTER := "extends Node2D\n\nstatic var games := 0\nvar won := false\n\n\nfunc _ready() -> void:\n\tgames += 1\n\twon = games > 1\n"
+const _RC_LEFTOVER := "extends Node2D\n\nvar won := false\n\n\nfunc _ready() -> void:\n\tvar games: int = get_tree().root.get_meta(\"games\", 0) + 1\n\tget_tree().root.set_meta(\"games\", games)\n\twon = games > 1\n"
+const _RC_PROBE := """extends SceneTree
+## -- <number> <scene> <goal> <seconds> [expression]: one job of op=reach (ended once that is true of it), its report in res://said_<number>.json
+
+const Reach := preload("res://addons/beckett/tools/playtest_reach.gd")
+
+var job: RefCounted
+var a := OS.get_cmdline_user_args()
+var enough := Expression.new()
+
+
+func _initialize() -> void:
+	job = Reach.new()
+	enough.parse(a[4] if a.size() > 4 else "false")
+	var opts := {"scene": a[1], "goal": a[2], "seconds": int(a[3]), "seed": 1, "player": "", "invariants": []}
+	var before := "res://tests/playtests/%s.json" % Reach.suite_name(a[1], a[2])
+	if FileAccess.file_exists(before):
+		opts["before"] = JSON.parse_string(FileAccess.get_file_as_string(before))
+	print("START ", job.start(opts, _save))
+
+
+func _save(n: String, suite: Dictionary) -> String:
+	_write("tests/playtests/%s.json" % n, suite)
+	return ""
+
+
+func _write(path: String, what: Dictionary) -> void:
+	DirAccess.make_dir_recursive_absolute(("res://" + path).get_base_dir())
+	var f := FileAccess.open("res://" + path, FileAccess.WRITE)
+	f.store_string(JSON.stringify(what))
+	f.close()
+
+
+func _process(_delta: float) -> bool:
+	OS.delay_msec(5)
+	if enough.execute([], job):
+		job.cancel()
+	if job.over:
+		_write("said_%s.json" % a[0], job.status())
+	return job.over
+"""
+
+
+## Jobs of op=reach in the scratch project, side by side: what each of them had to say. Rows of [scene, goal, seconds(, what is to be true of a job
+## to end it there)]: a time that is long enough on a quiet machine is not on a busy one.
+func _rc_jobs(rows: Array) -> Array:
+	var pids: Array = []
+	for i in rows.size():
+		pids.append(OS.create_process(OS.get_executable_path(), PackedStringArray(["--headless", "--path", ProjectSettings.globalize_path(_XF_DIR), "--script", "res://probe.gd", "--", str(i), "res://%s.tscn" % rows[i][0], rows[i][1], str(rows[i][2])] + rows[i].slice(3))))
+	var until := Time.get_ticks_msec() + 300000
+	while Time.get_ticks_msec() < until and pids.any(func(pid: int) -> bool: return OS.is_process_running(pid)):
+		OS.delay_msec(20)
+	for pid in pids:
+		OS.kill(pid)
+	return range(rows.size()).map(func(i: int) -> Dictionary:
+		var path := "%s/said_%d.json" % [_XF_DIR, i]
+		var said: Variant = JSON.parse_string(FileAccess.get_file_as_string(path)) if FileAccess.file_exists(path) else null
+		DirAccess.remove_absolute(path)
+		return said if said is Dictionary else {})
+
+
+## The whole of it, on a small level: a key, a step and a way out. Found, made short, saved, and played by the headless runner;
+## with the step out of reach that suite fails, and with the step somewhere else the way is mended from where it still leads.
+func _t_reach_end_to_end() -> bool:
+	print("[unit] v1.18 op=reach finds the way through a level, keeps it as a suite that fails when the level is broken, and mends it")
+	_rm_tree(_XF_DIR)
+	_wf(_XF_DIR + "/project.godot", _FR_PROJECT)
+	_put_runner(_XF_DIR)
+	for row in [["level", _RC_LEVEL], ["counter", _RC_COUNTER], ["leftover", _RC_LEFTOVER]]:
+		_wf("%s/%s.gd" % [_XF_DIR, row[0]], row[1])
+		_wf("%s/%s.tscn" % [_XF_DIR, row[0]], _ee_scene("%s.gd" % row[0]))
+	_wf(_XF_DIR + "/hero.gd", _RC_HERO)
+	_wf(_XF_DIR + "/probe.gd", _RC_PROBE)
+	var said := _rc_jobs([["level", _RC_GOAL, 120], ["counter", "won", 60, "_tries > 30"], ["leftover", "won", 60, "_per_process == 1 and not _places.is_empty()"], ["level", "get_node('Player').position.y > 0", 5],
+		["level", "get_node('Player').position.y < -9000", 60, "_said_inputs().get('res://level.tscn', {}).get('move the player', []).has('ui_right')"]])
+	var found: Dictionary = said[0]
+	var suite := str(found.get("suite", ""))
+	_ok(found.get("reached") == true and found.get("comes_back") == "3 of 3 runs" and suite.begins_with("reach_level_"), "it gets the key and jumps the step: %s" % str(found).left(900))
+	var moves := str(found.get("moves"))
+	_ok(moves.contains("ui_left") and moves.contains("ui_right") and moves.contains("ui_accept") and (found["moves"] as Array).size() <= 8, "...in a few moves: %s (%s)" % [moves, found.get("shrunk")])
+	_ok(found.get("player") == "Player" and not str(found).contains("no input moved"), "...of the player, and it does not say that nothing moves it when it got there before it knew what does: %s" % str(found.get("inputs")))
+	var inputs: Dictionary = (said[4].get("inputs", {}) as Dictionary).get("res://level.tscn", {})
+	_ok(inputs.get("move the player", []).has("ui_right") and inputs.get("do something else", []).has("ui_accept"), "it finds out what each input does, though none moves the player where the level starts: %s" % str(said[4]).left(400))
+	_ok(said[1].get("reached") == false and int(said[1].get("tries", 0)) > 30, "a static variable is put back between two games in one process, so what only a second game reaches is not reached: %s" % str(said[1]).left(300))
+	_ok(said[2].get("reached") == false and str(said[2].get("notes")).contains("does not start the same way twice"), "what cannot be put back is noticed when the way does not come back in a new process, and every try gets one of its own: %s" % str(said[2]).left(400))
+	_ok(said[3].get("reached") == true and not said[3].has("suite") and str(said[3].get("notes")).contains("with nobody playing"), "a goal that comes true by itself proves nothing, and is not saved: %s" % str(said[3]).left(300))
+	if suite.is_empty():
+		_rm_tree(_XF_DIR)
+		return true
+	var play := func() -> Dictionary:
+		var o: Array = []
+		var code := OS.execute(OS.get_executable_path(), PackedStringArray(["--headless", "--path", ProjectSettings.globalize_path(_XF_DIR), "res://addons/beckett/runtime/playtest_runner.tscn"]), o, true)
+		return {"code": code, "out": "\n".join(PackedStringArray(o))}
+	var green: Dictionary = play.call()
+	_ok(green["code"] == 0 and str(green["out"]).contains("ok   " + suite) and str(green["out"]).contains("reached at frame"), "the headless runner plays the suite: %s" % str(green["out"]).right(300).c_escape())
+	# --- a step nobody can jump, a goal that names nothing, and one that is no expression
+	_wf(_XF_DIR + "/level.gd", _RC_LEVEL.replace("Vector2(200, 60)", "Vector2(200, 200)"))
+	var file := "%s/tests/playtests/%s.json" % [_XF_DIR, suite]
+	var doc: Dictionary = JSON.parse_string(_rf(file))
+	for row in [["gone", "get_node('Gone').won"], ["odd", "won >"]]:
+		var other := doc.duplicate()
+		other.merge({"name": row[0], "goal": row[1]}, true)
+		_wf("%s/tests/playtests/%s.json" % [_XF_DIR, row[0]], JSON.stringify(other))
+	var red: Dictionary = play.call()
+	var text := str(red["out"])
+	_ok(red["code"] == 1 and text.contains("FAIL " + suite) and text.contains("not reached in") and text.contains("has_key = true") and text.contains("playtest op=reach"), "the suite fails when the step gets too high, says what it read, and how to go on: %s" % text.right(900).c_escape())
+	_ok(text.contains("BLOCKED gone") and text.contains("could not be evaluated on any frame") and text.contains("FAIL odd") and text.contains("the goal does not parse"), "a goal that could never be read blocks its suite, and one that does not parse fails it")
+	# --- the step is somewhere else now
+	_wf(_XF_DIR + "/level.gd", _RC_LEVEL.replace("Vector2(200, 60)", "Vector2(470, 60)"))
+	var mended: Dictionary = _rc_jobs([["level", _RC_GOAL, 120, "status().reached"]])[0]
+	_ok(mended.get("reached") == true and mended.get("state") == "cancelled" and mended.get("suite") == suite and str(mended.get("shrunk")).ends_with("as it was found"), "op=reach finds another way, and keeps it as it is when it is told to stop there: %s" % str(mended).left(500))
+	var again: Dictionary = _rc_jobs([["level", _RC_GOAL, 120]])[0]
+	_ok(again.get("reached") == true and int(again.get("tries", 99)) <= 20 and str(again.get("notes")).contains("saved before"), "...and one that still gets there is all it needs: %s" % str(again).left(500))
+	_rm_tree(_XF_DIR)
+	return true
+
+
+func _t_playtest_reach_op() -> bool:
+	print("[unit] v1.18 playtest op=reach: what it refuses, and what it says about itself")
+	var pt = _pt_with(_SeqBridge.new())
+	var scene := "res://tests/fixtures/smoke_scene.tscn"
+	for row in [[{"scene": scene}, "pass goal"], [{"scene": scene, "goal": "won >"}, "the goal does not parse"], [{"scene": "res://zz_gone.tscn", "goal": "won"}, "does not exist"], [{"scene": scene, "goal": "won", "seconds": 2}, "seconds must be a whole number from 5"], [{"scene": scene, "goal": "won", "invariants": [{"name": "hp", "expr": "hp > 0"}]}, "it takes no invariants"], [{"job_id": "reach-9"}, "there is no job 'reach-9'"], [{"cancel": true}, "there is no job"]]:
+		var args: Dictionary = row[0].duplicate()
+		args["op"] = "reach"
+		var refused := str(pt._playtest(args).get("error", ""))
+		_ok(refused.begins_with("op=reach: ") and refused.contains(row[1]) and pt._job == null, "op=reach %s is refused, and starts nothing: %s" % [str(row[0]), refused.left(140)])
+	var reg = Registry.new()
+	pt._register(reg)
+	var spec: Dictionary = reg.get_tool("playtest")
+	var props: Dictionary = (spec["input_schema"] as Dictionary)["properties"]
+	_ok(str(spec["description"]).contains("reach") and str(props["op"]["description"]).contains("reach") and props.has("goal") and props.has("player") and str(props["seconds"]["description"]).contains("reach"), "the description, the ops and the arguments name it")
+	for needle in ["REACH (1.18)", "come true ONCE", "scene_file_path ==", "no proof", "got_to", "still_false", "errors_on_the_way", "player=<node path>"]:
+		_ok(str(spec["help"]).contains(needle), "help(playtest) documents %s" % needle)
 	return true
 
 
@@ -16937,4 +18690,498 @@ func _t_security_doc_labels() -> bool:
 	var unlabeled := _full_names_in(doc, _full_only_tools(), true)
 	_ok(unlabeled.is_empty(), "every Full-only tool SECURITY.md names has the word Full within a hundred characters%s" % ("" if unlabeled.is_empty() else ": " + ", ".join(PackedStringArray(unlabeled))))
 	_ok(doc.contains("(Full edition)"), "...and the label it uses is the one on the page: (Full edition)")
+	return true
+
+
+# ---------------------------------------------------------------- 1.18: run_project_tests
+
+## What the frameworks really wrote and printed for a few small scripts, cut down to one test of each kind: GUT 9.7.1 and
+## gdUnit4 6.2.3 on Godot 4.7.2 where nothing else is said. The first GUT assert has a "]]>" in its text: GUT escapes nothing.
+const _GUT_XML := """<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="GutTests" failures="6" tests="9" >
+  <testsuite name="test/test_fail.gd" tests="4" failures="5" skipped="0" time="0.185483" >
+      <testcase name="test_wrong_sum" assertions="1" status="fail" classname="test/test_fail.gd" time="0.034765" >
+      <failure message="failed"><![CDATA[[2] expected to equal [3]:  sum <b> & "quotes" ]]> ภาษาไทย
+            at line 7]]></failure></testcase>
+      <testcase name="test_two_failures" assertions="2" status="fail" classname="test/test_fail.gd" time="0.031211" >
+      <failure message="failed"><![CDATA[[1] expected to equal [2]:  first
+            at line 10]]></failure></testcase>
+      <testcase name="test_script_error" assertions="1" status="fail" classname="test/test_fail.gd" time="0.027702" >
+      <failure message="failed"><![CDATA[Unexpected Errors:
+      [1] <engine-2>Invalid call. Nonexistent function 'do_it' in base 'Nil'.
+            at line -1]]></failure></testcase>
+      <testcase name="test_multiline" assertions="1" status="fail" classname="test/test_fail.gd" time="0.013297" >
+      <failure message="failed"><![CDATA[["a
+      b"] expected to equal ["a
+      c"]:
+            at line 29]]></failure></testcase>
+  </testsuite>
+  <testsuite name="test/test_fail.gd.TestInnerBad" tests="1" failures="1" skipped="0" time="0.012718" >
+      <testcase name="test_inner_bad" assertions="1" status="fail" classname="test/test_fail.gd.TestInnerBad" time="0.012718" >
+      <failure message="failed"><![CDATA[inner is bad
+            at line 34]]></failure></testcase>
+  </testsuite>
+  <testsuite name="test/test_misc.gd" tests="4" failures="0" skipped="1" time="0.052937" >
+      <testcase name="test_pending" assertions="0" status="pending" classname="test/test_misc.gd" time="0.009629" >
+      <skipped message="pending"><![CDATA[not written yet]]></skipped></testcase>
+      <testcase name="test_no_assert" assertions="0" status="no asserts" classname="test/test_misc.gd" time="0.012436" >
+      </testcase>
+      <testcase name="test_orphan" assertions="1" status="pass" classname="test/test_misc.gd" time="0.017688" >
+      </testcase>
+      <testcase name="test_warn" assertions="1" status="pass" classname="test/test_misc.gd" time="0.013184" >
+      </testcase>
+  </testsuite>
+</testsuites>"""
+const _GUT_OUT := """GUT version:  9.7.1
+
+res://test/test_fail.gd
+* test_wrong_sum
+    [Failed]:  [2] expected to equal [3]:  sum <b> & "quotes" ]]> ภาษาไทย
+      at line 7
+* test_two_failures
+    [Failed]:  [1] expected to equal [2]:  first
+      at line 10
+    [Failed]:  [3] expected to equal [4]:  second
+      at line 11
+* test_script_error
+    [Failed]:  Unexpected Errors:
+    [1] <engine-2>Invalid call. Nonexistent function 'do_it' in base 'Nil'.
+      at line -1
+* test_multiline
+    [Failed]:  ["a
+    b"] expected to equal ["a
+    c"]:
+      at line 29
+0/4 passed.
+
+res://test/test_fail.gd.TestInnerBad
+* test_inner_bad
+    [Failed]:  inner is bad
+      at line 34
+0/1 passed.
+
+res://test/test_misc.gd
+* test_pending
+    [Pending]:  not written yet
+* test_no_assert
+    [Risky]:  test_no_assert did not assert
+* test_orphan
+    1 Orphans
+        * [Lost:<Node#68652369829>]
+* test_warn
+1 orphans
+2/4 passed.
+
+==============================================
+= Run Summary
+==============================================
+
+res://test/test_fail.gd
+- test_two_failures
+    [Failed]:  [1] expected to equal [2]:  first
+          at line 10
+
+Totals
+------
+Tests                 9
+Orphans               1
+"""
+const _GUT_ERR := """SCRIPT ERROR: Invalid call. Nonexistent function 'do_it' in base 'Nil'.
+   at: test_script_error (res://test/test_fail.gd:21)
+   GDScript backtrace (most recent call first):
+       [0] test_script_error (res://test/test_fail.gd:21)
+       [1] _run_test (res://addons/gut/gut.gd:622)
+"""
+## One passing test, and what its script's before_all and after_all failed with: the report only counts those.
+const _GUT_SETUP_XML := """<testsuites name="GutTests" failures="2" tests="1" >
+  <testsuite name="extra/test_before_all.gd" tests="1" failures="2" skipped="0" time="0.0022" >
+      <testcase name="test_one" assertions="1" status="pass" classname="extra/test_before_all.gd" time="0.0022" >
+      </testcase>
+  </testsuite>
+</testsuites>"""
+const _GUT_SETUP_OUT := """res://extra/test_before_all.gd
+* before_all
+    [Failed]:  [1] expected to equal [2]:  setup is wrong
+      at line 3
+* test_one
+* after_all
+    [Failed]:  [3] expected to equal [4]:  teardown is wrong
+      at line 5
+1/1 passed.
+"""
+const _GUT_ONE_GOOD := """<testsuites name="GutTests" failures="0" tests="1" >
+  <testsuite name="broken/test_good.gd" tests="1" failures="0" skipped="0" time="0.0022" >
+      <testcase name="test_good" assertions="1" status="pass" classname="broken/test_good.gd" time="0.0022" >
+      </testcase>
+  </testsuite>
+</testsuites>"""
+const _BROKEN_ERR := """SCRIPT ERROR: Parse Error: Expected closing ")" after call arguments.
+   at: GDScript::reload (res://broken/test_broken.gd:4)
+   GDScript backtrace (most recent call first):
+       [0] load_script_using_custom_warnings (res://addons/gut/warnings_manager.gd:173)
+ERROR: Failed to load script "res://broken/test_broken.gd" with error "Parse error".
+   at: load (modules/gdscript/gdscript_resource_format.cpp:46)
+"""
+const _CRASH_ERR := """ERROR: boom
+   at: crash (core/core_bind.cpp:349)
+   GDScript backtrace (most recent call first):
+       [0] test_boom (res://crash/test_crash.gd:7)
+       [1] _run_test (%s/gut.gd:622)
+
+================================================================
+CrashHandlerException: Program crashed with signal 4
+Dumping the backtrace. Please include this when reporting the bug on: https://github.com/godotengine/godot/issues
+[1] 7ff64df64d03 (main+40d4d03) - no debug info in PE/COFF executable
+[2] 7ff8a8f77732 (ntdll.dll+127732) - no debug info in PE/COFF executable
+"""
+const _GDUNIT_XML := """<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites id="2026-12-24" name="report_1" tests="8" failures="2" skipped="1" flaky="0" time="0.000">
+	<testsuite id="0" name="fail_test" package="test" timestamp="2026-12-24T08:17:33" hostname="localhost" tests="5" failures="4" errors="1" skipped="0" flaky="0" time="0.382">
+		<testcase name="test_text" classname="fail_test" time="0.015">
+			<failure message="FAILED: res://test/fail_test.gd:10" type="FAILURE">
+<![CDATA[
+Expecting:
+ 'x'
+ but was
+ 'xsum <b> & "quotes" ]]> ภาษาไทย'
+	at 'test_text' in res://test/fail_test.gd:10
+]]>
+			</failure>
+		</testcase>
+		<testcase name="test_two_failures" classname="fail_test" time="0.014">
+			<failure message="FAILED: res://test/fail_test.gd:13" type="FAILURE">
+<![CDATA[
+Expecting:
+ 2
+ but was
+ 1
+	at 'test_two_failures' in res://test/fail_test.gd:13
+]]>
+			</failure>
+			<failure message="FAILED: res://test/fail_test.gd:14" type="FAILURE">
+<![CDATA[
+Expecting:
+ 4
+ but was
+ 3
+	at 'test_two_failures' in res://test/fail_test.gd:14
+]]>
+			</failure>
+		</testcase>
+		<testcase name="test_text_params:0 (&apos;&lt;x&gt; &amp; \\&apos;y\\&apos;&apos;)" classname="fail_test" time="0.013">
+			<failure message="FAILED: res://test/fail_test.gd:24" type="FAILURE">
+<![CDATA[
+Expecting:
+ 'z'
+ but was
+ 'z<x> & "y"'
+	at 'test_text_params' in res://test/fail_test.gd:24
+]]>
+			</failure>
+		</testcase>
+		<testcase name="test_error_in_game_code" classname="fail_test" time="0.038">
+			<error message="ERROR: res://test/fail_test.gd:5" type="ABORT">
+<![CDATA[
+Godot Runtime Error !
+  'Invalid call. Nonexistent function 'lose_health' in base 'Nil'.'
+	at 'hurt' in res://game/enemy.gd:5
+	at 'test_error_in_game_code' in res://test/fail_test.gd:8
+]]>
+			</error>
+		</testcase>
+		<testcase name="test_push_error" classname="fail_test" time="0.018">
+		</testcase>
+	</testsuite>
+	<testsuite id="1" name="misc_test" package="test" timestamp="2026-12-24T08:17:34" hostname="localhost" tests="2" failures="0" errors="0" skipped="1" flaky="0" time="0.167">
+		<testcase name="test_skipped" classname="misc_test" time="0.000">
+			<skipped message="SKIPPED: res://test/misc_test.gd:4">
+<![CDATA[
+This test is skipped!
+  Reason: 'not written yet'
+]]>
+			</skipped>
+		</testcase>
+		<testcase name="test_orphan" classname="misc_test" time="0.014">
+		</testcase>
+	</testsuite>
+	<testsuite id="2" name="setup_test" package="test" timestamp="2026-12-24T08:23:59" hostname="localhost" tests="1" failures="2" errors="0" skipped="0" flaky="0" time="0.042">
+		<testcase name="test_one" classname="setup_test" time="0.012">
+		</testcase>
+	</testsuite>
+</testsuites>
+"""
+const _GDUNIT_OUT := """Run Test Suite: res://test/fail_test.gd
+  res://test/fail_test.gd > test_text STARTED
+  res://test/fail_test.gd > test_text FAILED 15ms
+  Report:
+  Expecting:
+ 'x'
+ but was
+ 'xsum <b> & "quotes" ]]> ภาษาไทย'	at 'test_text' in res://test/fail_test.gd:10
+
+Statistics: 5 test cases | 1 errors | 4 failures | 0 flaky | 0 skipped | 0 orphans | FAILED 382ms
+
+Run Test Suite: res://test/misc_test.gd
+  res://test/misc_test.gd > test_orphan STARTED
+  res://test/misc_test.gd > test_orphan PASSED 14ms
+  Report:
+  WARNING: Detected 1 possible orphan nodes.
+	No details available. Run tests in debug mode to collect details.
+
+Statistics: 2 test cases | 0 errors | 0 failures | 0 flaky | 1 skipped | 1 orphans | PASSED 167ms
+
+Run Test Suite: res://test/setup_test.gd
+  res://test/setup_test.gd > test_one STARTED
+  res://test/setup_test.gd > test_one PASSED 12ms
+
+  setup_test > finalize()  Report:
+  Expecting:
+ 2
+ but was
+ 1	at 'before' in res://test/setup_test.gd:3  Expecting:
+ 4
+ but was
+ 3	at 'after' in res://test/setup_test.gd:5
+Statistics: 1 test cases | 0 errors | 2 failures | 0 flaky | 0 skipped | 0 orphans | FAILED 42ms
+
+Overall Summary: 8 test cases | 1 errors | 6 failures | 0 flaky | 1 skipped | 1 orphans |
+Exit code: 100
+"""
+## A suite of one test: `package`, `name`, its failures, and what is in the test.
+const _GDUNIT_ONE := """<testsuites id="2026-12-24" name="report_1" tests="1" failures="%d" skipped="0" flaky="0" time="0.000">
+	<testsuite id="0" name="%s" package="%s" hostname="localhost" tests="1" failures="%d" errors="0" skipped="0" flaky="0" time="0.662">
+		<testcase name="test_one" classname="orph_test" time="0.107">%s
+		</testcase>
+	</testsuite>
+</testsuites>
+"""
+
+
+## A run that is over, the way run_project_tests hands it to its reader.
+func _project_run(framework: String, out: String, xml: String, exit_code: int, more: Dictionary = {}) -> Dictionary:
+	var run := {"framework": framework, "dir": "res://addons/gut" if framework == "gut" else "res://addons/gdUnit4", "name": framework, "engine": "4.7.2",
+		"ran": "res://test", "seconds": 1.0, "xml": xml, "out": out, "err": "", "exit_code": exit_code, "ended_by": "", "list_passed": false}
+	run.merge(more, true)
+	return ProjectTestReport.read(run)
+
+
+## "<test> <file name>:<line>" of every failure, and with `message` that text too.
+func _failed_at(r: Dictionary, message: bool = false) -> Array:
+	return r.get("failures", []).map(func(f: Dictionary) -> String: return "%s %s:%s%s" % [f.get("test", "-"), str(f["file"]).get_file(), f.get("line", "?"), " " + str(f.get("message", "")) if message else ""])
+
+
+func _t_project_tests_gut() -> bool:
+	print("[unit] 1.18: what a GUT run left behind, read into one result")
+	var r := _project_run("gut", _GUT_OUT, _GUT_XML, 1, {"err": _GUT_ERR, "list_passed": true})
+	_ok(r["state"] == "failed" and r["ok"] == false and r["counts"] == {"scripts": 2, "tests": 9, "failed": 5, "skipped": 1, "risky": 1, "passed": 2}, "a failing run: the state and the numbers (%s)" % r["counts"])
+	_ok(_failed_at(r) == ["test_wrong_sum test_fail.gd:7", "test_two_failures test_fail.gd:10", "test_two_failures test_fail.gd:11", "test_script_error test_fail.gd:21", "test_multiline test_fail.gd:29", "TestInnerBad.test_inner_bad test_fail.gd:34"],
+		"...every failing assert with its line: the second one of a test is on the console only, a script error's line only in the engine's text (%s)" % ", ".join(PackedStringArray(_failed_at(r))))
+	var said := _failed_at(r, true)
+	_ok(str(said[0]).ends_with("[2] expected to equal [3]:  sum <b> & \"quotes\" ]]> ภาษาไทย") and str(said[4]).ends_with("[\"a\nb\"] expected to equal [\"a\nc\"]:"), "...and with its whole text: a ]]> in it, Thai, several lines without the report's indent")
+	_ok(r["skipped"][0]["message"] == "not written yet" and r["risky"][0]["test"] == "test_no_assert" and r["orphans"] == {"count": 1, "in": ["res://test/test_misc.gd > test_orphan"]}, "...the pending test with its reason, the one without an assert, and where the orphan came from")
+	_ok(r["suites"][1] == {"file": "res://test/test_misc.gd", "skipped": 1, "risky": 1, "passed": 2, "passed_tests": ["test_orphan", "test_warn"]} and not r.has("script_errors"), "...list_passed names the tests that passed, and the script error is not told twice")
+
+	r = _project_run("gut", _GUT_SETUP_OUT, _GUT_SETUP_XML, 1)
+	_ok(r["state"] == "failed" and _failed_at(r) == ["before_all test_before_all.gd:3", "after_all test_before_all.gd:5"] and r["counts"] == {"scripts": 1, "tests": 1, "passed": 1}, "before_all and after_all: the report has one passing test and a count, the console has what failed")
+	r = _project_run("gut", "", _GUT_SETUP_XML, 0)
+	_ok(r["state"] == "failed" and str(r["failures"][0]["message"]).contains("counts 2 failures"), "...and with nothing on the console the count alone is a failure")
+
+	# What a test or the game prints can look like the start of a test.
+	r = _project_run("gut", "res://fancy/test_Player.gd\n* test_ok\n* test_ภาษา<parameterized>\n* item\n* two words\n    [Failed]:  [1] expected to equal [2]:  \n      at line 12\n    [Failed]:  [3] expected to equal [4]:  \n      at line 13\n1/2 passed.\n",
+		"<testsuites name=\"GutTests\" failures=\"1\" tests=\"2\" >\n  <testsuite name=\"fancy/test_Player.gd\" tests=\"2\" failures=\"2\" >\n      <testcase name=\"test_ok\" status=\"pass\" >\n      </testcase>\n      <testcase name=\"test_ภาษา\" status=\"fail\" >\n      <failure message=\"failed\"><![CDATA[[1] expected to equal [2]:  \n            at line 12]]></failure></testcase>\n  </testsuite>\n</testsuites>", 1)
+	_ok(_failed_at(r) == ["test_ภาษา test_Player.gd:12", "test_ภาษา test_Player.gd:13"], "a printed list with stars does not take over the failures after it (%s)" % ", ".join(PackedStringArray(_failed_at(r))))
+
+	# A plain assert_true(x) has no text, and then GUT leaves out the colon too.
+	r = _project_run("gut", "res://bare/test_bare.gd\n* before_all\n    [Failed] \n      at line 5\n* test_bare\n    [Failed] \n      at line 9\n    [Failed] \n      at line 10\n    [Failed]:  [1] expected to equal [2]:  \n      at line 11\n* test_text\n    [Failed]:  a text\n      at line 15\n* test_pending\n    [Pending] \n0/3 passed.\n",
+		"<testsuites name=\"GutTests\" failures=\"2\" tests=\"3\" >\n  <testsuite name=\"bare/test_bare.gd\" tests=\"3\" failures=\"5\" skipped=\"1\" >\n      <testcase name=\"test_bare\" assertions=\"3\" status=\"fail\" >\n      <failure message=\"failed\"><![CDATA[\n            at line 9]]></failure></testcase>\n      <testcase name=\"test_text\" assertions=\"1\" status=\"fail\" >\n      <failure message=\"failed\"><![CDATA[a text\n            at line 15]]></failure></testcase>\n      <testcase name=\"test_pending\" assertions=\"0\" status=\"pending\" >\n      <skipped message=\"pending\"><![CDATA[]]></skipped></testcase>\n  </testsuite>\n</testsuites>", 1)
+	_ok(_failed_at(r) == ["test_bare test_bare.gd:9", "test_bare test_bare.gd:10", "test_bare test_bare.gd:11", "test_text test_bare.gd:15", "before_all test_bare.gd:5"] and str(r["failures"][0]["message"]).contains("no text") and r["counts"] == {"scripts": 1, "tests": 3, "failed": 2, "skipped": 1},
+		"an assert without a text keeps its line, and the ones after it are found too (%s)" % ", ".join(PackedStringArray(_failed_at(r))))
+
+	r = _project_run("gut", "res://broken/test_good.gd\n* test_good\n1/1 passed.\n", _GUT_ONE_GOOD, 0, {"err": _BROKEN_ERR})
+	_ok(r["state"] == "failed" and r["not_loaded"] == [{"file": "res://broken/test_broken.gd", "line": 4, "message": "Parse Error: Expected closing \")\" after call arguments."}] and str(r["notes"]).contains("did not run"),
+		"a test script that does not load fails the run, though GUT leaves it out of the report and exits with 0")
+	r = _project_run("gut", "res://broken/test_good.gd\n* test_good\n", _GUT_ONE_GOOD, 0)
+	_ok(r["state"] == "passed" and r["ok"] == true and not r.has("failures") and not r.has("notes"), "control: the same report without that error is a pass")
+	r = _project_run("gut", "", _GUT_ONE_GOOD, 7)
+	_ok(r["state"] == "failed" and str(r["notes"]).contains("exit code 7"), "all passed and an exit code of 7 is no pass, and the note says why")
+
+	var crash_out := "res://crash/test_crash.gd\n* test_fine\n* test_boom\n"
+	r = _project_run("gut", crash_out, "", -1073741795, {"err": _CRASH_ERR % "res://addons/gut"})
+	_ok(r["state"] == "crashed" and r["ok"] == false and r["during"] == {"test": "test_boom", "file": "res://crash/test_crash.gd"} and not r.has("counts"), "a crash leaves no report: that is no pass, and the test it happened in is named")
+	_ok(str(r["last_output"]).contains("ERROR: boom") and str(r["last_output"]).contains("signal 4") and not str(r["last_output"]).contains("PE/COFF") and not str(r["last_output"]).contains("addons/gut"), "...with the last lines it printed, and without the nameless native frames and the framework's own")
+	r = _project_run("gut", crash_out, _GUT_XML.left(900), 1)
+	_ok(r["state"] == "crashed" and not r.has("notes"), "a report that was cut short is no report")
+	r = _project_run("gut", crash_out, "", 0)
+	_ok(r["state"] == "crashed" and str(r["notes"]).contains("quit()"), "...and a run that broke off with exit code 0 was quit from inside, which the note says")
+	r = _project_run("gut", crash_out, "", -1, {"ended_by": "timeout"})
+	_ok(r["state"] == "timed_out" and r["during"]["test"] == "test_boom" and not r.has("exit_code"), "a run that was ended at its limit says where it was")
+
+	var none := "<testsuites name=\"GutTests\" failures=\"0\" tests=\"0\" >\n  </testsuites>"
+	r = _project_run("gut", "\n[GUT ERROR]:  Nothing was run.\n", none, 0)
+	_ok(r["state"] == "no_tests" and r["ok"] == false and str(r["notes"]).contains("test_*.gd"), "no tests found, exit code 0: no pass, and the note says how GUT names its scripts")
+	r = _project_run("gut", "", _GUT_ONE_GOOD.replace("status=\"pass\"", "status=\"pending\""), 0)
+	_ok(r["state"] == "none_passed" and r["ok"] == false, "nothing but pending tests is no pass either")
+	r = _project_run("gut", "", "", 1, {"err": "SCRIPT ERROR: Parse Error: Could not resolve class \"GutErrorTracker\", because of a parser error.\n   at: GDScript::reload (res://addons/gut/utils.gd:229)\nERROR: Failed to load script \"res://addons/gut/gut_cmdln.gd\" with error \"Parse error\".\n   at: load (modules/gdscript/gdscript.cpp:3022)\n"})
+	_ok(str(r.get("error", "")).contains("GutErrorTracker") and str(r.get("error", "")).contains("utils.gd:229") and str(r.get("suggestion", "")).contains("made for this Godot version"), "a GUT that does not fit this Godot is an error that says so, not a result")
+
+	# GUT 9.4.0 on 4.4.1: it lets a test pass that a script error stopped, and its total of the run counts an orphan of its own.
+	r = _project_run("gut", "res://broken/test_good.gd\n* test_good\n    [Orphans]:  1.0 new orphan in test.\n[Orphans]:  2.0 new orphans in script.\n1/1 passed.\n\n\nres://broken/test_two.gd\n* test_b\n    [Orphans]:  1.0 new orphan in test.\n[Orphans]:  1.0 new orphan in script.\n1/1 passed.\n\n= Run Summary\n[Orphans]:  Total orphans in run 4.0\nTotal orphans = 5.0\n", _GUT_ONE_GOOD, 0,
+		{"err": "SCRIPT ERROR: Invalid call. Nonexistent function 'do_it' in base 'Nil'.\n   at: test_good (res://broken/test_good.gd:21)\n"})
+	_ok(r["state"] == "passed" and r["script_errors"] == [{"file": "res://broken/test_good.gd", "line": 21, "message": "Invalid call. Nonexistent function 'do_it' in base 'Nil'."}], "a script error that failed no test is told beside the verdict")
+	_ok(r["orphans"] == {"count": 3, "in": ["res://broken/test_good.gd > test_good", "res://broken/test_two.gd > test_b"]}, "...and the orphans of its scripts are added up (%s)" % r["orphans"])
+
+	# Long lists are cut, and say so.
+	var many := ""
+	var many_out := "res://test/test_many.gd\n"
+	for i in 60:
+		many += "<testcase name=\"test_%d\" status=\"fail\" ><failure message=\"failed\"><![CDATA[%s\n            at line %d]]></failure></testcase>\n" % [i, "x".repeat(3000), i + 1]
+	r = _project_run("gut", many_out, "<testsuites name=\"GutTests\"><testsuite name=\"test/test_many.gd\" failures=\"60\" >%s</testsuite></testsuites>" % many, 1)
+	_ok(r["failures"].size() == 40 and r["failures_not_shown"] == 20 and r["counts"]["failed"] == 60 and JSON.stringify(r).length() < 30000 and str(r["failures"][0]["message"]).ends_with("(3000 characters)"), "60 failures with long texts: 40 are shown, the rest is counted, and the texts are cut to fit (%d characters)" % JSON.stringify(r).length())
+	return true
+
+
+func _t_project_tests_gdunit() -> bool:
+	print("[unit] 1.18: what a gdUnit4 run left behind, read into one result")
+	var r := _project_run("gdunit4", _GDUNIT_OUT, _GDUNIT_XML, 100)
+	_ok(r["state"] == "failed" and r["ok"] == false and r["counts"] == {"scripts": 3, "tests": 8, "failed": 4, "passed": 3, "skipped": 1}, "a failing run: the state and the numbers (%s)" % r["counts"])
+	_ok(_failed_at(r) == ["test_text fail_test.gd:10", "test_two_failures fail_test.gd:13", "test_two_failures fail_test.gd:14", "test_text_params:0 ('<x> & \\'y\\'') fail_test.gd:24", "test_error_in_game_code enemy.gd:5", "before setup_test.gd:3", "after setup_test.gd:5"],
+		"...every failure with its line, those of before() and after() from the console (%s)" % ", ".join(PackedStringArray(_failed_at(r))))
+	_ok(r["failures"][0]["message"] == "Expecting:\n 'x'\n but was\n 'xsum <b> & \"quotes\" ]]> ภาษาไทย'", "...the text without the trace that ends it")
+	_ok(r["failures"][4].get("suite") == "res://test/fail_test.gd" and r["failures"][4].get("stack") == ["hurt (res://game/enemy.gd:5)", "test_error_in_game_code (res://test/fail_test.gd:8)"], "...an error in the game's code stands where it happened (the report's own line pairs that number with the test script), with the test script and the calls beside it")
+	_ok(r["skipped"][0]["message"].contains("not written yet") and r["orphans"] == {"count": 1, "in": ["res://test/misc_test.gd > test_orphan"]}, "...the skipped test with its reason, and where the orphan came from")
+
+	# 5.1.1 on 4.4.1: other words for the same, and no trace.
+	var old_out := "Run Test Suite: res://extra/setup_test.gd\n  res://extra/setup_test.gd > test_one STARTED\n  res://extra/setup_test.gd > test_one PASSED 69ms\n\nsetup_test:finalze\n  Report:\n    line 1: WARNING:\n     Detected <1> orphan nodes during test suite setup stage! Check before() and after()!\n  Report:\n    line <n/a>: Expecting:\n     '2'\n     but was\n     '1'\n  Report:\n    line 5: Expecting:\n     '4'\n     but was\n     '3'\n\nStatistics: 1 tests cases | 0 errors | 2 failures | 0 flaky | 0 skipped | 1 orphans | FAILED 130ms\n"
+	r = _project_run("gdunit4", old_out, _GDUNIT_ONE % [2, "setup_test", "extra", 2, ""], 100)
+	_ok(r["state"] == "failed" and _failed_at(r) == ["before or after setup_test.gd:?", "before or after setup_test.gd:5"] and str(r["failures"][0]["message"]).begins_with("Expecting:"), "5.x: both failures of before() and after(), one without a line, and not the warning about an orphan (%s)" % ", ".join(PackedStringArray(_failed_at(r))))
+	old_out = "Run Test Suite: res://orph/orph_test.gd\n  res://orph/orph_test.gd > test_one STARTED\n  res://orph/orph_test.gd > test_one PASSED 107ms\n  Report:\n    line 1: WARNING:\n     Detected <1> orphan nodes during test setup! Check before_test() and after_test()!\n\n\norph_test:finalze\n  Report:\n    line 1: WARNING:\n     Detected <1> orphan nodes during test suite setup stage! Check before() and after()!\n\nStatistics: 1 tests cases | 0 errors | 0 failures | 0 flaky | 0 skipped | 2 orphans | PASSED 662ms\n\nOverall Summary: 1 tests cases | 0 errors | 0 failures | 0 flaky | 0 skipped | 2 orphans |\n"
+	r = _project_run("gdunit4", old_out, _GDUNIT_ONE % [0, "orph_test", "orph", 0, ""], 101)
+	_ok(r["state"] == "passed" and r["orphans"] == {"count": 2, "in": ["res://orph/orph_test.gd > test_one", "res://orph/orph_test.gd > before or after"]}, "orphans alone (exit code 101) are a pass, and their warning in the closing report is no failure")
+
+	# 6.2.3 runs the closing report of a suite together, the orphan's warning behind the last trace.
+	var new_out := "Run Test Suite: res://extra/om_test.gd\n  res://extra/om_test.gd > test_one STARTED\n  res://extra/om_test.gd > test_one PASSED 88ms\n\n  om_test > finalize()  Report:\n%s  WARNING: Detected 1 possible orphan nodes.\n\t⚠️No details available. Run tests in debug mode to collect details.\nStatistics: 1 test cases | 0 errors | 2 failures | 0 flaky | 0 skipped | 1 orphans | FAILED 263ms\n\n\nOverall Summary: 1 test cases | 0 errors | 2 failures | 0 flaky | 0 skipped | 1 orphans |\n"
+	r = _project_run("gdunit4", new_out % "  Expecting:\n 2\n but was\n 1\tat 'before' in res://extra/om_test.gd:5  Expecting:\n 4\n but was\n 3\tat 'after' in res://extra/om_test.gd:7", _GDUNIT_ONE % [2, "om_test", "extra", 2, ""], 100)
+	_ok(_failed_at(r, true) == ["before om_test.gd:5 Expecting:\n 2\n but was\n 1", "after om_test.gd:7 Expecting:\n 4\n but was\n 3"] and r["orphans"] == {"count": 1, "in": ["res://extra/om_test.gd > before or after"]}, "6.x: the same two and the orphan, all in one line (%s)" % ", ".join(PackedStringArray(_failed_at(r))))
+	r = _project_run("gdunit4", new_out % "", _GDUNIT_ONE % [0, "om_test", "extra", 0, ""], 101)
+	_ok(r["state"] == "passed" and not r.has("failures") and r["orphans"]["count"] == 1, "...and the orphan alone is no failure")
+
+	var again := "\n\t\t\t<failure message=\"FAILED: res://flaky/mix_test.gd:7\" type=\"FAILURE\">\n<![CDATA[\nExpecting:\n 2\n but was\n 1\n\tat 'test_one' in res://flaky/mix_test.gd:7\n]]>\n\t\t\t</failure>"
+	r = _project_run("gdunit4", "Run Test Suite: res://flaky/mix_test.gd\n  res://flaky/mix_test.gd > test_one STARTED\n  res://flaky/mix_test.gd > test_one FLAKY (2 retries) 13ms\n", _GDUNIT_ONE % [0, "mix_test", "flaky", 0, again], 0)
+	_ok(r["state"] == "passed" and r["counts"] == {"scripts": 1, "tests": 1, "flaky": 1} and r["flaky"].size() == 1 and not r.has("failures"), "a test that passed when it was tried again is flaky, though its failure is still in the report")
+	r = _project_run("gdunit4", "", _GDUNIT_ONE % [0, "mix_test", "flaky", 0, again], 0)
+	_ok(r["state"] == "passed" and r["flaky"].size() == 1, "...also when the console does not say so: the suite counts no failure")
+	r = _project_run("gdunit4", "", _GDUNIT_ONE % [3, "mix_test", "flaky", 3, again.repeat(3)], 100)
+	_ok(r["state"] == "failed" and r["failures"].size() == 1, "a test that failed three times in a row is one failure, not three")
+	r = _project_run("gdunit4", "Run Test Suite: res://flaky/mix_test.gd\n  res://flaky/mix_test.gd > test_one STARTED\n  res://flaky/mix_test.gd > test_one FLAKY (2 retries) 13ms\n  res://flaky/mix_test.gd > test_bad STARTED\n  res://flaky/mix_test.gd > test_bad FAILED (retry 3) 14ms\n",
+		_GDUNIT_ONE % [3, "mix_test", "flaky", 3, again + "\n\t\t</testcase>\n\t\t<testcase name=\"test_bad\" classname=\"mix_test\" time=\"0.014\">" + again.repeat(3)], 100)
+	_ok(_failed_at(r) == ["test_bad mix_test.gd:7"] and r["flaky"].size() == 1 and r["flaky"][0]["test"] == "test_one" and r["counts"] == {"scripts": 1, "tests": 2, "flaky": 1, "failed": 1}, "a flaky test and one that never passes, in one suite, are kept apart (%s)" % r["counts"])
+
+	var skipped_out := "Run Test Suite: res://skipsuite/skipped_test.gd\n  res://skipsuite/skipped_test.gd > test_one STARTED\n  res://skipsuite/skipped_test.gd > test_one PASSED 0ms\n  Report:\n  This test is skipped!\n  Reason: 'Skipped from the entire test suite'\n\n\n  skipped_test > finalize()  Report:\n  The Entire test-suite is skipped!\n  Skipped 1 tests\n  Reason: 'not on this platform'\n\nStatistics: 1 test cases | 0 errors | 0 failures | 0 flaky | 1 skipped | 0 orphans | PASSED 0ms\n"
+	var skipped := "\n\t\t\t<skipped message=\"SKIPPED: res://skipsuite/skipped_test.gd:5\">\n<![CDATA[\nThis test is skipped!\n  Reason: 'Skipped from the entire test suite'\n]]>\n\t\t\t</skipped>"
+	r = _project_run("gdunit4", skipped_out, _GDUNIT_ONE % [0, "skipped_test", "skipsuite", 0, skipped], 0)
+	_ok(r["state"] == "none_passed" and r["ok"] == false and str(r["skipped"]).contains("not on this platform"), "a suite that skips itself is no pass, and its reason comes from the console")
+
+	r = _project_run("gdunit4", "Run Test Suite: res://crash/crash_test.gd\n  res://crash/crash_test.gd > test_fine STARTED\n  res://crash/crash_test.gd > test_fine PASSED 22ms\n\n  res://crash/crash_test.gd > test_boom STARTED\n", "", -1073741795, {"err": _CRASH_ERR % "res://addons/gdUnit4"})
+	_ok(r["state"] == "crashed" and r["during"] == {"test": "test_boom", "file": "res://crash/crash_test.gd"} and r["exit_code"] == -1073741795, "a crash leaves no report: that is no pass, and the test it happened in is named")
+	r = _project_run("gdunit4", "Scanning for test suites in: res://empty\nNo test cases found, abort test run!\nExit code: 0\n", "", 0)
+	_ok(r["state"] == "no_tests" and r["ok"] == false and str(r["notes"]).contains("GdUnitTestSuite"), "no tests found, exit code 0 and no report: no pass, and the note says what gdUnit4 looks for")
+	r = _project_run("gdunit4", "Script errors were detected during test discovery!\nAbnormal exit with 105\n", "", 105, {"err": _BROKEN_ERR.replace("res://addons/gut", "res://addons/gdUnit4")})
+	_ok(r["state"] == "failed" and r["not_loaded"][0]["line"] == 4 and str(r["notes"]).contains("runs nothing at all"), "6.x runs nothing while one test script does not load: failed, with the script and the line")
+	r = _project_run("gdunit4", _GDUNIT_OUT, "", 100)
+	_ok(r["state"] == "no_report" and r["ok"] == false and not r.has("during"), "the tests ran and nobody wrote a report (a project can switch that off): no result is made up")
+	r = _project_run("gdunit4", _GDUNIT_OUT, "", 100, {"err": "SCRIPT ERROR: Parse Error: Too many arguments for \"get_as_text()\" call. Expected at most 0 but received 1.\n   at: GDScript::reload (res://addons/gdUnit4/src/core/GdUnitFileAccess.gd:197)\nERROR: Failed to load script \"res://addons/gdUnit4/bin/GdUnitCmdTool.gd\" with error \"Compilation failed\".\n   at: load (modules/gdscript/gdscript.cpp:3022)\n"})
+	_ok(str(r.get("error", "")).contains("get_as_text") and str(r.get("suggestion", "")).contains("gdUnit4 6 needs Godot 4.5"), "...unless its own scripts did not load (5.1.1 on 4.7.2): then that is the answer")
+	return true
+
+
+## The jobs of a server, and nothing else of it.
+class _JobsServer extends RefCounted:
+	var jobs = Jobs.new()
+
+
+func _t_project_tests_tool() -> bool:
+	print("[unit] 1.18: run_project_tests picks what to run, and looks after the run")
+	var tool = ProjectTestTools.new()
+	tool.server = _JobsServer.new()
+	var here: Array = tool._framework("auto").keys()
+	_ok(here == ["error", "suggestion"] and str(tool._framework("")["error"]).contains("Neither GUT"), "a project with neither framework is told so")
+	_ok(str(tool._framework("gut")["error"]).contains("res://addons/gut/gut_cmdln.gd") and str(tool._framework("junit")["error"]).contains("not 'junit'"), "...and so is one that asks for a framework it does not have, or for one that there is not")
+	_ok(tool._target("gut", "res://tests/") == {"paths": ["res://tests"], "ran": "res://tests"} and tool._target("gdunit4", ProjectSettings.globalize_path("res://tests/unit_tests.gd"))["ran"] == "res://tests/unit_tests.gd", "path is a folder or a script, and an absolute one is turned into res://")
+	var refused: Array = ["res://plugin.cfg.none", "res://project.godot", "res://..", "user://", "C:/Windows" if OS.get_name() == "Windows" else "/etc"].filter(func(p: String) -> bool: return tool._target("gut", p).has("error"))
+	_ok(refused.size() == 5, "a path that is not there, is no script, or lies outside the project is refused (%d of 5)" % refused.size())
+	var linked := "res://beckett_unit_tests_link"
+	var outside := _os_temp_dir() + "/beckett_unit_tests_outside"
+	for p in [linked, outside]:
+		_rm_tree_links_safe(p)
+	_wf(outside + "/test_a.gd", "extends Node\n")
+	if _make_link(outside, linked, true):
+		_ok(str(tool._target("gut", linked).get("error", "")).begins_with("Refused to read"), "...and so is a folder of the project that is a link out of it")
+	else:
+		print("  skip  link: this OS would not let the test create one")
+	for p in [linked, outside]:
+		_rm_tree_links_safe(p)
+
+	# test_run calls a test bare. One of GUT's passed there whatever it asserted.
+	var light := "res://addons/beckett/tools/test_tools.gd"
+	if ResourceLoader.exists(light):
+		var dir := "res://beckett_unit_framework"
+		_rm_tree_links_safe(dir)
+		_wf(dir + "/base.gd", "class_name GutTest\nextends Node\nfunc assert_eq(_a, _b) -> void:\n\tpass\n")
+		_wf(dir + "/test_a.gd", "extends \"%s/base.gd\"\nfunc test_bad() -> void:\n\tassert_eq(1, 2)\n" % dir)
+		_wf(dir + "/test_b.gd", "extends Node\nfunc test_good() -> void:\n\tpass\n")
+		var bare: Dictionary = load(light).new()._test_run({"path": dir})["json"]
+		_ok(bare["ok"] == false and bare["passed"] == 1 and bare["failed"] == 1 and str(bare["suites"]).contains("extends GutTest") and str(bare["suites"]).contains("run_project_tests"), "test_run does not pass a GUT test it cannot run, and names the tool that can")
+		_rm_tree_links_safe(dir)
+	else:
+		print("[unit] test_run assert skipped (Lite build: test_tools trimmed)")
+
+	var gut: Array = ProjectTestTools.command("gut", ["res://test", "res://more"], "/tmp/x")
+	_ok(gut.has("-gdir=res://test,res://more") and gut.has("-ginclude_subdirs") and gut.has("-gjunit_xml_file=/tmp/x/results.xml") and gut.has("-gexit") and gut.has("-gselect=") and gut.has("-gtest="), "GUT gets the folders, a place for its report, and an empty value for what .gutconfig.json could narrow")
+	gut = ProjectTestTools.command("gut", ["res://test/test_a.gd"], "/tmp/x")
+	_ok(gut.has("-gtest=res://test/test_a.gd") and gut.has("-gdir=") and not gut.has("-ginclude_subdirs"), "...one script goes in alone, without the folders the config names")
+	gut = ProjectTestTools.command("gut", [], "/tmp/x")
+	_ok(not gut.any(func(a: String) -> bool: return a.begins_with("-gdir") or a.begins_with("-gselect")), "...and with no path the config is left to say it")
+	_ok(ProjectTestTools.command("gdunit4", ["res://a", "res://b"], "/tmp/x") == ["--ignoreHeadlessMode", "-c", "-rc", "1", "-rd", "/tmp/x", "-a", "res://a", "-a", "res://b"], "gdUnit4 gets the folders and the place for its report")
+
+	var at: int = ProjectTestReport._line_of("res://tests/unit_tests.gd", "_EditionServer", "is_lite")
+	var line := FileAccess.get_file_as_string("res://tests/unit_tests.gd").get_slice("\n", at - 1)
+	_ok(at > 0 and line == "\tfunc is_lite() -> bool:", "the line a test begins on is found in an inner class too (%d)" % at)
+
+	if not Jobs.reads_output():
+		_ok(str(tool._start({}).get("error", "")).contains("needs Godot 4.4"), "before Godot 4.4 the tool says that it cannot run")
+		return true
+	var jobs = tool.server.jobs
+	var said: Dictionary = jobs.spawn("tests", OS.get_executable_path(), ["--version"], {}, 20000, true)
+	Jobs.poll_until(20000, 5, func() -> Dictionary: jobs.tick(); return {} if bool(jobs.status(said["job_id"])["running"]) else {"over": true})
+	var st: Dictionary = jobs.status(said["job_id"])
+	var version: String = jobs.output_of(said["job_id"])["stdio"]
+	_ok(int(st["exit_code"]) == 0 and not st.has("ended_by") and version.begins_with("%d.%d" % [Engine.get_version_info()["major"], Engine.get_version_info()["minor"]]), "a job's output is kept whole when it ends by itself (%s)" % version.strip_edges())
+
+	# A program that sits there for a minute stands in for a run that hangs.
+	var sitting := ["ping", ["-n", "60", "127.0.0.1"]] if OS.get_name() == "Windows" else ["sleep", ["60"]]
+	var slow: Dictionary = jobs.spawn("tests", sitting[0], sitting[1], {}, 300, true)
+	OS.delay_msec(350)
+	jobs.tick()
+	st = jobs.status(slow["job_id"])
+	_ok(not bool(st["running"]) and st.get("ended_by") == "timeout" and float(st["seconds"]) >= 0.3, "a job past its limit is ended, though nobody asked for it")
+
+	var run: Dictionary = jobs.spawn("tests", sitting[0], sitting[1], {}, 60000, true)
+	var folder := OS.get_user_data_dir().path_join("beckett_tests/unit_%d" % OS.get_process_id())
+	DirAccess.make_dir_recursive_absolute(folder + "/report_1")
+	var f := FileAccess.open(folder + "/report_1/index.html", FileAccess.WRITE)
+	f.store_string("x")
+	f.close()
+	tool._run = {"id": run["job_id"], "reply": {}, "framework": "gut", "name": "GUT 9.7.1", "ran": "res://test", "folder": folder, "list_passed": false, "bytes": -1, "look_at": 0}
+	_ok(str(tool._run_tests({"path": "res://tests"}).get("error", "")).contains("job_id=%s" % run["job_id"]), "one run at a time: a second start is refused and told how to wait for the first")
+	_ok(str(tool._run_tests({"job_id": "tests-99"}).get("error", "")).contains("the last one is %s" % run["job_id"]), "a job_id that is not there is refused")
+	var ended: Dictionary = tool._run_tests({"cancel": true})
+	_ok(ended.get("json", {}).get("state") == "cancelled" and not OS.is_process_running(int(run["pid"])) and not DirAccess.dir_exists_absolute(folder), "cancel ends the process and clears its folder")
+	_ok(tool._run_tests({"job_id": run["job_id"]}) == ended and tool._run_tests({"cancel": true}) == ended, "...and its answer can be asked for again")
+	run = jobs.spawn("tests", sitting[0], sitting[1], {}, 60000, true)
+	tool._run = {"id": run["job_id"], "reply": {}, "framework": "gut", "name": "GUT 9.7.1", "ran": "res://test", "folder": folder, "list_passed": false, "bytes": -1, "look_at": 0}
+	tool.stop_background()
+	_ok(not OS.is_process_running(int(run["pid"])), "a run does not outlive the server")
+
+	var held := Jobs.Reader.hold("first line\nsecond line\n".to_utf8_buffer(), "x".repeat(200).to_utf8_buffer() + "\nlast but one\nlast line\n".to_utf8_buffer(), 100).get_string_from_utf8()
+	_ok(held == "first line\nsecond line\nlast but one\nlast line\n", "of an endless output the first and the last lines are kept, whole ones (%s)" % held.c_escape())
 	return true

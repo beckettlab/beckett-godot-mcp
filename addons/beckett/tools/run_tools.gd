@@ -17,7 +17,9 @@ const BLOCK_SLICE_MS := 1500
 const MCPJobsScript := preload("res://addons/beckett/core/jobs.gd")  # poll_until (B2)
 const CallArgs := preload("res://addons/beckett/core/callargs.gd")  # flags arrive as text from lenient clients
 const PathGuard := preload("res://addons/beckett/core/path_guard.gd")  # the read rule for every path a caller names
+const Journal := preload("res://addons/beckett/core/change_journal.gd")  # what op=undo can take back
 const RuntimeBridge := preload("res://addons/beckett/core/runtime_bridge.gd")  # game_view_state: is this editor about to embed the game?
+const ObserveTools := preload("res://addons/beckett/tools/runtime_observe_tools.gd")  # main_screen_class: which screen the editor shows
 
 # Quiet play (v1.16 M5d). The launched game inherits the editor's environment (how BECKETT_RUNTIME_PORT reaches
 # it), and runtime/quiet.gd applies what BECKETT_QUIET asks for. The editor sets it for the one play call (the
@@ -148,6 +150,7 @@ func _play_scene(args: Dictionary) -> Dictionary:
 	else:
 		_quiet_requested = false
 	var what := ""
+	Journal.before_saves()  # the editor saves every edited scene before it plays one
 	if not scene.is_empty():
 		EditorInterface.play_custom_scene(scene)
 		what = "playing %s" % scene
@@ -195,7 +198,7 @@ func _quiet_arm(on: bool) -> void:
 			mode = "embedded"
 	elif str(gv.get("mode", "")) == "unknown":
 		mode = "embedded"  # cannot tell whether the game will be embedded: leave its window alone, mute only
-	_quiet_plan = {"mode": mode, "editor_embeds": embedded, "embed_avoided": avoided, "placement": str(gv.get("placement", "")), "view_before": _main_screen_kind(),
+	_quiet_plan = {"mode": mode, "editor_embeds": embedded, "embed_avoided": avoided, "placement": str(gv.get("placement", "")), "view_before": ObserveTools.main_screen_class(),
 		"headless_editor": DisplayServer.get_name() == "headless"}
 	OS.set_environment(QUIET_ENV, mode)
 
@@ -207,7 +210,7 @@ func _quiet_after_play() -> void:
 	_quiet_disarm()
 	if not _quiet_requested:
 		return
-	_quiet_plan["view_after"] = _main_screen_kind()
+	_quiet_plan["view_after"] = ObserveTools.main_screen_class()
 	_quiet_plan["note"] = quiet_note(_quiet_plan, spawned)
 
 
@@ -254,20 +257,6 @@ func _gate_on() -> bool:
 	ProjectSettings.set_setting(EMBED_GATE, EMBED_GATE_VALUE)
 	_gate_active = true
 	return true
-
-
-## Which editor view is showing: the class of the visible main-screen control (CanvasItemEditor is 2D,
-## Node3DEditor 3D, ScriptEditor Script, and the Game workspace has its own), "" when it cannot be read.
-func _main_screen_kind() -> String:
-	if not Engine.is_editor_hint():
-		return ""  # no editor (the unit suite): there is no main screen to read
-	var holder: Control = EditorInterface.get_editor_main_screen()
-	if holder == null:
-		return ""
-	for c in holder.get_children():
-		if c is Control and (c as Control).visible:
-			return str(c.get_class())
-	return ""
 
 
 ## What the editor did for a quiet play, in one sentence (the game's own account comes with wait_until

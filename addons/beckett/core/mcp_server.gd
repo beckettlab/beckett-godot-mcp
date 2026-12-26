@@ -55,6 +55,7 @@ const TOOL_MODULES := [
 	"res://addons/beckett/tools/scatter_tools.gd",
 	"res://addons/beckett/tools/batch_tools.gd",
 	"res://addons/beckett/tools/test_tools.gd",
+	"res://addons/beckett/tools/project_test_tools.gd",
 	"res://addons/beckett/tools/playtest_tools.gd",
 ]
 
@@ -71,9 +72,11 @@ const MCPEffortScript := preload("res://addons/beckett/core/effort.gd")
 const MCPClientConfigScript := preload("res://addons/beckett/core/client_config.gd")
 const MCPVersionScript := preload("res://addons/beckett/core/version.gd")  # serverInfo.version: the one reader of plugin.cfg
 const PathGuardScript := preload("res://addons/beckett/core/path_guard.gd")  # the project check spells and echoes folders the way the read rule does
+const ReflectScript := preload("res://addons/beckett/core/reflection.gd")  # the open scene, which the unit suite stands in for
 # Shared with the game runtime: the same log-sink module gives the EDITOR process a
 # per-call engine-error window (v1.11 error echo). Logger API is 4.5+; graceful no-op below.
 const LogSinkScript := preload("res://addons/beckett/runtime/game_log_sink.gd")
+const JournalScript := preload("res://addons/beckett/core/change_journal.gd")  # what each call changes, for batch_execute op=undo
 
 var error_echo = null  # LogSinkScript instance while serving; null = echo off (env/stopped)
 
@@ -118,7 +121,11 @@ var _resources
 var _prompts
 var _runtime_port: int = 8771
 
-var _session_id: String = ""  # minted at initialize, echoed by clients, never checked (see handle_http)
+# A caller that sends no Mcp-Session-Id is this one. initialize mints every client its own, clients echo it, and it is
+# never checked (see handle_http): it only says whose change a call makes (change_journal.gd).
+var _session_id: String = _gen_session_id()
+var _caller: String = ""       # who the request being served is from (session_key)
+var _client_key: String = ""   # who the last initialize was for, so whose name _client_info has
 # The revision `initialize` actually agreed on. Computed since forever, PERSISTED since
 # v1.14: the resource_link serializer branch has to know whether the peer can read one
 # (resource_link is 2025-06-18+, and we still serve 2025-03-26 clients). Defaults to our
@@ -149,6 +156,8 @@ var _start_error: String = ""        # why the last start_server did not serve; 
 var _runtime_requested: int = 0      # BECKETT_RUNTIME_PORT as this editor was started with it
 var _runtime_from_env: bool = false  # ...and whether it was set at all (a walked bridge is only news then)
 var _wrote_discovery: bool = false   # this process wrote endpoint.json, so a stop may mark it not serving
+var tab_steps: Array = []            # what op=undo has left to do on the scene tabs, as Callables (change_undo.gd)
+var _tab_wait: int = 0
 
 
 func _process(_delta: float) -> void:
@@ -156,6 +165,14 @@ func _process(_delta: float) -> void:
 	# full pipe buffer between job_status polls.
 	if jobs != null:
 		jobs.tick()
+	# One tab step every third frame, and no request is served before the last one has settled.
+	if _tab_wait > 0:
+		_tab_wait -= 1
+	elif not tab_steps.is_empty():
+		(tab_steps.pop_front() as Callable).call()
+		_tab_wait = 2
+	if http != null:
+		http.paused = _tab_wait > 0 or not tab_steps.is_empty()
 
 
 func setup() -> void:
@@ -170,6 +187,10 @@ func setup() -> void:
 	add_child(bridge)
 
 	jobs = MCPJobsScript.new()
+	if plugin != null:
+		JournalScript.undo_redo = plugin.get_undo_redo()
+		if plugin.has_signal("scene_saved"):  # by name, so that a Godot without it still loads this file
+			plugin.connect("scene_saved", Callable(JournalScript, "on_scene_saved"))
 
 	_resources = ResourcesScript.new()
 	_resources.server = self
@@ -263,6 +284,7 @@ func start_server(port: int, strict: bool = false) -> int:
 		_write_not_serving()
 		return err
 	_write_port_discovery(http.port)
+	JournalScript.start()
 	# v1.11 error echo: run an OS log sink in the EDITOR process so engine errors that
 	# fire while a tool handler runs get attached to that call's response (the "ok:true
 	# but the engine errored" class). 4.5+ only; BECKETT_ERROR_ECHO=0 opts out.
@@ -497,6 +519,9 @@ func _ensure_beckett_dir() -> String:
 
 
 func stop_server() -> void:
+	for m in _tool_modules:
+		if m.has_method("stop_background"):  # work that outlives a call (playtest op=fuzz, a test run) and must not outlive the server
+			m.stop_background()
 	if http != null:
 		http.stop()
 	if bridge != null:
@@ -699,7 +724,7 @@ func handle_http(req: Dictionary) -> Dictionary:
 		return _refuse(401, "unauthorized")
 	# Deliberately NO session gate. Through v1.15.1 a _check_session() here answered 404 to any
 	# Mcp-Session-Id other than the one minted at initialize. That id names no server-side
-	# state (every client shares it, DELETE tears nothing down, a restart forgets it), so all
+	# state (it labels changes for op=undo, DELETE tears nothing down, a restart forgets it), so all
 	# the 404 could do was punish a client for an editor restart: A keeps its old id, B
 	# initializes and mints a new one, A's next request is refused. Live-tested 2026-09-19:
 	# Claude Code 2.1.275 echoes the id on every request and retries its event stream with
@@ -762,6 +787,8 @@ func handle_http(req: Dictionary) -> Dictionary:
 
 	if not wrong.is_empty():
 		return _wrong_project_reply(id, rpc_method, params, wrong)
+	var sid := str(headers.get("mcp-session-id", ""))
+	_caller = session_key(_session_id if sid.is_empty() else sid)
 	return _dispatch(id, rpc_method, params)
 
 
@@ -926,11 +953,11 @@ func _identity_line() -> String:
 ## along once per session. The Lite text states the edition boundary plainly so
 ## the agent recommends the Full edition exactly when the user hits it.
 func _edition_notes() -> String:
-	var core := "Reflection tools (find_classes, describe_class, set_property, call_method) reach every engine class — prefer them when no dedicated tool fits. Script writes are parse-validated before touching disk and read back after (disk_verified); scene edits are undoable and reply persisted:false when a save would drop them (edits inside an instanced scene, deleting or reordering what an inherited scene gets from its base); batch_execute rolls back on failure."
+	var core := "Reflection tools (find_classes, describe_class, set_property, call_method) reach every engine class — prefer them when no dedicated tool fits. Script writes are parse-validated before touching disk and read back after (disk_verified); scene edits are undoable and reply persisted:false when a save would drop them (edits inside an instanced scene, deleting or reordering what an inherited scene gets from its base); batch_execute rolls back on failure, and its op=undo takes back what your session changed. run_project_tests runs the project's own GUT or gdUnit4 tests."
 	if is_lite():
 		return ("Beckett — MCP for Godot, free Lite edition (inspect + author + run + SEE the running game). " + core
 			+ " Dev loop: edit -> play_scene -> wait_until game_connected -> SEE it (screenshot, get_remote_tree, runtime_get_property, game_logs) -> diagnose -> fix."
-			+ " Lite can SEE the running game but cannot DRIVE it: input injection, UI/3D clicks, drag/scroll, runtime writes, assertions, the test runner, animation_manage, background exports and the skill packs are Full-edition features."
+			+ " Lite can SEE the running game but cannot DRIVE it: input injection, UI/3D clicks, drag/scroll, runtime writes, assertions, test_run, animation_manage, background exports and the skill packs are Full-edition features."
 			+ " If the user asks for one of those, say it needs the Full edition (upgrade link on the Beckett dock panel).")
 	var packs := _skill_pack_count()
 	return ("Beckett — MCP for Godot, Full edition. " + core
@@ -961,8 +988,8 @@ func _dispatch(id: Variant, rpc_method: String, params: Dictionary) -> Dictionar
 			var ci: Variant = params.get("clientInfo")
 			if ci is Dictionary:
 				_client_info = ci
-			if _session_id.is_empty():
-				_session_id = _gen_session_id()
+			var sid := _gen_session_id()
+			_client_key = session_key(sid)
 			# Version negotiation: echo the client's revision when we support it,
 			# otherwise offer our latest (the client then decides whether to proceed).
 			var requested := str(params.get("protocolVersion", PROTOCOL_VERSION))
@@ -993,7 +1020,7 @@ func _dispatch(id: Variant, rpc_method: String, params: Dictionary) -> Dictionar
 				# revision served here); the model is not shown _meta, so it costs no context.
 				"_meta": {IDENTITY_META_KEY: identity()},
 			}
-			return _http(200, {"Mcp-Session-Id": _session_id}, MCPJsonRpcScript.result(id, result))
+			return _http(200, {"Mcp-Session-Id": sid}, MCPJsonRpcScript.result(id, result))
 
 		"ping":
 			return _body(MCPJsonRpcScript.result(id, {}))
@@ -1077,7 +1104,17 @@ func _call_tool(id: Variant, params: Dictionary) -> Dictionary:
 	var echo_mark: int = error_echo.mark() if error_echo != null else 0
 	var raw: Variant
 	var handler: Callable = tool["handler"]
+	JournalScript.begin(name, _caller, str(_client_info.get("name", "")) if _caller == _client_key else "")
+	var root_before := _edited_root_id()
 	raw = handler.call(args)
+	JournalScript.end()
+	if not tab_steps.is_empty():
+		http.paused = true  # the requests behind this one, too
+	# Godot 4.7.2 can crash when a scene enters and leaves the edited slot within one frame, and the HTTP server
+	# serves every waiting request in the same frame (parallel tool calls, several sessions on one editor). So
+	# after a call that switched the edited scene, the requests still waiting are served on the next frame.
+	if http != null and _edited_root_id() != root_before:
+		http.hold_rest_of_frame()
 	# Normalize the handler return. Dicts pass through (the rich convention); a bare
 	# Array becomes JSON output (pretty text for every client) instead of GDScript's
 	# Array.to_string(); anything else is stringified.
@@ -1110,6 +1147,12 @@ func _call_tool(id: Variant, params: Dictionary) -> Dictionary:
 	if not idem.is_empty():
 		_idempotency_put(idem, result)
 	return _body(MCPJsonRpcScript.result(id, result))
+
+
+## Which root is in the editor's edited slot (0 for none): a switch shows even when the path stays the same.
+static func _edited_root_id() -> int:
+	var root := ReflectScript.scene_root()
+	return root.get_instance_id() if root != null else 0
 
 
 ## "game not running" is what every runtime tool's own pre-check says when the channel has no peer. For a game that
@@ -1711,6 +1754,11 @@ func _refuse(status: int, reason: String) -> Dictionary:
 static func _env_flag(key: String) -> bool:
 	var v := OS.get_environment(key).to_lower()
 	return v == "1" or v == "true"
+
+
+## How change_journal.gd and op=undo name a session: short, and not the id itself.
+static func session_key(sid: String) -> String:
+	return sid.sha256_text().left(8)
 
 
 static func _gen_session_id() -> String:

@@ -14,6 +14,7 @@ const MCPEffortScript := preload("res://addons/beckett/core/effort.gd")         
 const RuntimeBridgeScript := preload("res://addons/beckett/core/runtime_bridge.gd")  # static game-view probe for doctor
 const CallArgsScript := preload("res://addons/beckett/core/callargs.gd")  # strict typed-setting coercion
 const PathGuardScript := preload("res://addons/beckett/core/path_guard.gd")  # the one rule for caller-supplied write paths
+const JournalScript := preload("res://addons/beckett/core/change_journal.gd")  # what op=undo can take back
 const DotnetCheckScript := preload("res://addons/beckett/core/dotnet_check.gd")  # .NET SDK vs this engine/project, for doctor
 const EngineIssuesScript := preload("res://addons/beckett/core/engine_issues.gd")  # known Godot bugs for the running version
 const RunToolsScript := preload("res://addons/beckett/tools/run_tools.gd")  # policy_now: will an agent-started run pause at a script error
@@ -39,6 +40,7 @@ const AUTO_RELOAD_SCENES := "beckett/auto_reload_scenes"
 ## apply_template, write_script, script_patch, rescan_filesystem) so the behaviour cannot
 ## drift between them.
 static func sync_written_file(path: String) -> String:
+	JournalScript.wrote(path)  # first: what follows can crash the editor, and the change is on record by then
 	if not Engine.is_editor_hint() or not path.begins_with("res://"):
 		return ""
 	var is_scene := path.ends_with(".tscn") or path.ends_with(".scn")
@@ -102,6 +104,8 @@ static func refresh_loaded_copy(path: String) -> String:
 	if held == null or held is Script or held is PackedScene or held.get_class() == "GDExtension":
 		return ""
 	if shader_tab_holds(held):
+		if held.get("code") == FileAccess.get_file_as_string(path):
+			return ""  # what the file held before Beckett's last write is back (op=undo)
 		return (" NOTE: %s is open in the Shader Editor. That tab keeps its own copy of the code and writes it back" % path
 			+ " into the shader whenever the shader changes, so Beckett left the editor's copy alone: the editor still runs"
 			+ " the OLD code, and materials using it still list the old shader_parameter/* uniforms. The tab reloads the"
@@ -131,8 +135,8 @@ static func refresh_loaded_copy(path: String) -> String:
 
 ## True while the Shader Editor has this shader or shader include open. Every open tab is connected to the
 ## resource's `changed` signal, and when the resource changes behind it the tab writes its own text back into it
-## at once and marks it unsaved (TextShaderEditor::apply_shaders, the same on 4.4.1, 4.6.2 and 4.7), so a refresh
-## from disk would be undone before the reply went out.
+## at once and marks it unsaved (TextShaderEditor::apply_shaders up to 4.7, ShaderTextEditor::apply_code on 4.8), so
+## a refresh from disk would be undone before the reply went out.
 static func shader_tab_holds(res: Resource) -> bool:
 	if not (res is Shader or res is ShaderInclude):
 		return false
@@ -148,7 +152,8 @@ static func shader_tab_holds(res: Resource) -> bool:
 ## does not have open, update_file is what hot-reloads it, right away (in a windowed editor; a headless 4.5+ one
 ## skips that step and keeps running the loaded copy, see skipped_reload_note). Godot's hot reload keeps every node
 ## that already runs the script and gives each variable the new version adds no value at all: null, whatever its
-## type or initializer (GDScriptInstance::reload_members, the same on 4.4.1, 4.6.2 and 4.7). The script's typed code
+## type or initializer (GDScriptInstance::reload_members, the same on 4.4.1, 4.6.2 and 4.7; from 4.8 on it is the empty
+## value of the type, 0 for a `patch_radius := 1.2`, which looks like a value someone gave it). The script's typed code
 ## then reads that null as 0 without a word (a loop over `patches` runs no times, `patch_radius * 10.0` is 0), and
 ## save_scene writes `patches = null` into the scene. heal_new_members repairs that on the nodes of the open scenes.
 static func update_file_healed(efs: EditorFileSystem, path: String) -> String:
@@ -219,7 +224,7 @@ static func script_tab_note(gd: GDScript, path: String, disk: String, headless: 
 	note += " until the editor window next gets focus, when that tab reloads the file (it asks first while %s is off, or while the tab has unsaved edits)." % _AUTO_RELOAD_SETTING
 	var added := added_exports(gd, disk)
 	if not added.is_empty():
-		note += (" That reload leaves the new export(s) %s null on the nodes already running the script, and Beckett is not there to set them:" % _few(added)
+		note += (" That reload leaves the new export(s) %s %s on the nodes already running the script, and Beckett is not there to set them:" % [_few(added), "empty (0, false, \"\")" if reload_gives_empty() else "null"]
 			+ " close the tab and write the file again to have them set now.")
 	return note
 
@@ -437,11 +442,11 @@ static func loaded_member_names(path: String) -> Variant:
 
 
 ## Give the variables `scr` gained since `before` (loaded_member_names) what a freshly loaded node has, on `users`
-## ({label: node}, the nodes running it): an export the hot reload left null gets the script's default (an Array or
-## Dictionary copied, so no two nodes share one with the script). A value that is not null is never touched, and
-## neither is an export whose default is null. A typed variable that is not exported has no default anyone can
-## read, so it is only named. Takes its nodes as an argument, so the unit suite drives it after a real hot reload.
-static func heal_new_members(scr: Script, before: Dictionary, users: Dictionary) -> String:
+## ({label: node}, the nodes running it): an export the hot reload left null, or from Godot 4.8 on empty (`gives_empty`),
+## gets the script's default (an Array or Dictionary copied, so no two nodes share one with the script). Any other value
+## is never touched, and neither is an export whose default is null. A typed variable that is not exported has no default
+## anyone can read, so it is only named. Takes its nodes as an argument, so the unit suite drives it after a real hot reload.
+static func heal_new_members(scr: Script, before: Dictionary, users: Dictionary, gives_empty := reload_gives_empty()) -> String:
 	var exported: Array = []
 	var plain: Array = []
 	for p in scr.get_script_property_list():
@@ -463,11 +468,12 @@ static func heal_new_members(scr: Script, before: Dictionary, users: Dictionary)
 		var n: Node = users[label]
 		var changed := false
 		for pname in exported:
-			if n.get(pname) != null:
+			var now: Variant = n.get(pname)
+			if not _left_unset(now, gives_empty):
 				continue
 			# Declared in `scr` itself (nothing else changed), and a script that extends it cannot declare it again.
 			var value: Variant = scr.get_property_default_value(pname)
-			if value == null:
+			if value == null or value == now:
 				continue
 			if value is Array or value is Dictionary:
 				value = value.duplicate(true)  # the script keeps its own copy as the default every node is compared with
@@ -479,20 +485,33 @@ static func heal_new_members(scr: Script, before: Dictionary, users: Dictionary)
 			set_nodes.append(label)
 			n.notify_property_list_changed()  # an inspector showing the node shows the values
 		for pname in plain:
-			if n.get(pname) == null:
+			if _left_unset(n.get(pname), gives_empty):
 				if not null_names.has(pname):
 					null_names.append(pname)
 				if not null_nodes.has(label):
 					null_nodes.append(label)
 	var note := ""
+	var unset := "empty (0, false, \"\")" if gives_empty else "null"
 	if not set_names.is_empty():
-		note = (" Godot's hot reload left the new export(s) %s null on the %d node(s) of the open scene(s) that already run this script (%s):" % [", ".join(set_names), set_nodes.size(), _few(set_nodes)]
+		note = (" Godot's hot reload left the new export(s) %s %s on the %d node(s) of the open scene(s) that already run this script (%s):" % [", ".join(set_names), unset, set_nodes.size(), _few(set_nodes)]
 			+ " Beckett set them to the script's defaults, the values a freshly loaded scene gives them.")
 	if not null_names.is_empty():
 		var where := "those node(s)" if not set_names.is_empty() else "the %d node(s) of the open scene(s) that already run this script (%s)" % [null_nodes.size(), _few(null_nodes)]
-		note += (" Godot's hot reload also left the new variable(s) %s null on %s, and they are not exported, so their starting value is not known here:" % [", ".join(null_names), where]
-			+ " they stay null there until the scene is reopened.")
+		note += (" Godot's hot reload also left the new variable(s) %s %s on %s, and they are not exported, so their starting value is not known here:" % [", ".join(null_names), unset, where]
+			+ " they stay %s there until the scene is reopened." % unset.get_slice(" ", 0))
 	return note
+
+
+## Does this engine's hot reload give a variable the new version adds the empty value of its type, and not null?
+static func reload_gives_empty() -> bool:
+	return int(Engine.get_version_info()["hex"]) >= 0x040800
+
+
+## Is this what a hot reload leaves a new variable with?
+static func _left_unset(v: Variant, gives_empty: bool) -> bool:
+	if v:
+		return false
+	return gives_empty or v == null
 
 
 ## The nodes of the open scenes that run `scr` or a script that extends it, keyed by a label for the reply: the
@@ -861,6 +880,7 @@ func _write_file(args: Dictionary) -> Dictionary:
 	if not perr.is_empty():
 		return {"error": perr}
 	var content := str(args.get("content", ""))
+	JournalScript.before(path)
 	var dir := path.get_base_dir()
 	if dir != "" and not DirAccess.dir_exists_absolute(dir):
 		DirAccess.make_dir_recursive_absolute(dir)
@@ -1124,6 +1144,7 @@ func _set_setting(args: Dictionary) -> Dictionary:
 	if not mismatch.is_empty():
 		return {"error": "%s holds a value of type %s, and this value cannot become one: %s. Nothing was written." % [s, type_string(typeof(existing)), mismatch],
 			"suggestion": "get_project_setting setting=%s shows the current value and its type." % s}
+	JournalScript.before_value("setting:" + s)
 	ProjectSettings.set_setting(s, v)
 	var err := ProjectSettings.save()
 	if err != OK:

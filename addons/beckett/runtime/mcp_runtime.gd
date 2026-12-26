@@ -182,14 +182,18 @@ func _process(delta: float) -> void:
 	_quiet.tick(delta)  # a no-op unless this play was asked to be quiet
 	_peer.poll()
 	var st := _peer.get_status()
+	if st == StreamPeerTCP.STATUS_CONNECTED and not _hello_sent:
+		_hello_sent = true
+		# v1.9.1 handshake: identify to the editor bridge with the session token the
+		# editor exported into our environment (empty when auth is off — the bridge
+		# accepts either per its own expected_token). Sent exactly once per connection;
+		# the bridge consumes it before promoting us to the live peer.
+		_peer.put_data((JSON.stringify({"hello": OS.get_environment("BECKETT_RUNTIME_TOKEN")}) + "\n").to_utf8_buffer())
+		# Read again: macOS 26.7 calls a port nobody listens on connected until this first write
+		# fails. Counted as a link that was lost, it was dialed again at once, every other frame,
+		# with an engine error each time.
+		st = _peer.get_status()
 	if st == StreamPeerTCP.STATUS_CONNECTED:
-		if not _hello_sent:
-			_hello_sent = true
-			# v1.9.1 handshake: identify to the editor bridge with the session token the
-			# editor exported into our environment (empty when auth is off — the bridge
-			# accepts either per its own expected_token). Sent exactly once per connection;
-			# the bridge consumes it before promoting us to the live peer.
-			_peer.put_data((JSON.stringify({"hello": OS.get_environment("BECKETT_RUNTIME_TOKEN")}) + "\n").to_utf8_buffer())
 		_was_connected = true
 		var avail := _peer.get_available_bytes()
 		if avail > 0:

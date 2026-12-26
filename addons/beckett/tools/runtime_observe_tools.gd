@@ -24,6 +24,7 @@ const MCPJobsScript := preload("res://addons/beckett/core/jobs.gd")  # poll_unti
 const CapturesScript := preload("res://addons/beckett/core/captures.gd")  # deliver=link (v1.14)
 const CallArgs := preload("res://addons/beckett/core/callargs.gd")  # flags arrive as text from lenient clients
 const PathGuard := preload("res://addons/beckett/core/path_guard.gd")  # save_to: no write through a link that leaves the project
+const Journal := preload("res://addons/beckett/core/change_journal.gd")  # what op=undo can take back
 const GameState := preload("res://addons/beckett/runtime/game_state.gd")  # state_fields: the caps a game's state answer is held to again
 const CaptureSource := preload("res://addons/beckett/runtime/capture_source.gd")  # the sizing math both capture targets share (1.17)
 const RuntimeBridge := preload("res://addons/beckett/core/runtime_bridge.gd")  # with_kind: what a command with no answer may still do (1.17)
@@ -355,18 +356,31 @@ static func editor_view_pick(shown_2d: bool, shown_3d: Array, screen: String) ->
 
 
 ## The class of the editor's main screen on show (CanvasItemEditor, Node3DEditor, ScriptEditor ...), "" when unreadable.
-static func _main_screen_class() -> String:
+static func main_screen_class() -> String:
+	if not Engine.is_editor_hint():
+		return ""  # no editor (the unit suite): there is no main screen to read
 	var holder: Control = EditorInterface.get_editor_main_screen()
 	if holder == null:
 		return ""
-	for c in holder.get_children():
-		if c is Control and (c as Control).visible:
-			# The Script and Game screens sit in a WindowWrapper (what lets them float): name the editor inside it.
-			for inner in c.get_children():
-				if _SCREEN_NAMES.has(inner.get_class()):
-					return inner.get_class()
-			return str(c.get_class())
-	return ""
+	var shown: Control = null
+	if holder.visible:
+		for c in holder.get_children():
+			if c is Control and (c as Control).visible:
+				shown = c
+				break
+	else:
+		# From Godot 4.8 on each main screen is a dock in one tab container, and this holder is left behind hidden.
+		for tabs in EditorInterface.get_base_control().find_children("*", "EditorMainScreen", true, false):
+			if tabs is TabContainer:
+				shown = (tabs as TabContainer).get_current_tab_control()
+	if shown == null:
+		return ""
+	if not _SCREEN_NAMES.has(shown.get_class()):
+		# Script (up to 4.7) and Game sit in a WindowWrapper (what lets them float): name the editor inside it.
+		for cls in _SCREEN_NAMES:
+			if not shown.find_children("*", cls, true, false).is_empty():
+				return cls
+	return shown.get_class()
 
 
 ## The long-edge cap of a target=editor capture: max_dim as given, else DEFAULT_MAX_DIM unless scale, region or save_to
@@ -397,7 +411,7 @@ func _editor_screenshot(args: Dictionary) -> Dictionary:
 			var v: Variant = EditorInterface.call("get_editor_viewport_3d", i)
 			views_3d.append(v)
 			shown_3d.append(v is Viewport and _on_screen(v as Viewport))
-	var pick := editor_view_pick(vp2 != null and _on_screen(vp2), shown_3d, _main_screen_class())
+	var pick := editor_view_pick(vp2 != null and _on_screen(vp2), shown_3d, main_screen_class())
 	if pick.has("error"):
 		return {"error": str(pick["error"])}
 	var vp: Viewport = vp2
@@ -505,6 +519,7 @@ func _save_capture(b64: String, path: String) -> String:
 		var lerr: String = PathGuard.link_escape_error(path)
 		if not lerr.is_empty():
 			return lerr
+	Journal.before(path)
 	var dir := path.get_base_dir()
 	if not dir.is_empty() and not DirAccess.dir_exists_absolute(dir):
 		var derr := DirAccess.make_dir_recursive_absolute(dir)

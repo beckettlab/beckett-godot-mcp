@@ -1,7 +1,7 @@
 # Install & Connect — Beckett (MCP for Godot)
 
 ## Requirements
-- **Godot 4.2+** (4.4+ recommended; CI-verified on 4.4.1, and on 4.6.3 & 4.7.2 across Windows, macOS and Linux, with a warn-only 4.8-beta lane). Standard editor: no Node.js, no Python, nothing else.
+- **Godot 4.2+** (4.4+ recommended; CI-verified on 4.4.1 & 4.6.3 on Linux, and on 4.7.2 & 4.8 across Windows, macOS and Linux, with a warn-only 4.9-dev lane). Standard editor: no Node.js, no Python, nothing else.
 - An MCP client: **Claude Code**, **Cursor**, **VS Code** (Copilot or Cline), **Codex**, **Gemini CLI**, **Antigravity**, **Devin Desktop** (formerly Windsurf), **Claude Desktop** (through a bridge), or any Streamable-HTTP MCP client.
 
 ## Quickest path (TL;DR)
@@ -46,7 +46,7 @@ The server speaks **MCP Streamable HTTP**, so any HTTP-capable MCP client connec
 | **Antigravity** | HTTP | panel **Connect Detected Clients** → `~/.gemini/config/mcp_config.json` |
 | **Devin Desktop** (formerly Windsurf) | HTTP | panel **Connect Detected Clients** → `%APPDATA%\devin\mcp_config.json` (`~/.config/devin/mcp_config.json` on macOS and Linux; the Devin CLI reads the same file). Older Windsurf installs: `~/.codeium/windsurf/mcp_config.json` |
 | **Zed / Continue / others** | HTTP | point at `http://127.0.0.1:8770/mcp` (or paste the `mcpServers` block from the panel's **Copy config JSON (other clients)**) |
-| **Claude Desktop** | stdio only | panel **Connect Detected Clients** → `claude_desktop_config.json` (an `npx -y mcp-remote@0.14.3` bridge) |
+| **Claude Desktop** | stdio only | panel **Connect Detected Clients** → `claude_desktop_config.json` (an `npx -y mcp-remote@0.19.1` bridge) |
 | **Any MCP client** | Streamable HTTP | URL `http://127.0.0.1:8770/mcp` |
 
 The panel writes the right file shape per client (Claude Code and Cursor use `mcpServers`, VS Code's own file uses `servers`, Codex uses TOML). **Connect Detected Clients** only writes for clients it finds on the machine, never writes through a symbolic link, and tells you why when it cannot write a file. Only stdio-only clients (Claude Desktop) need Node/`npx`, for the bridge, on their side.
@@ -83,9 +83,9 @@ Cline keeps its **own** MCP list and **ignores `.vscode/mcp.json`** (that file i
 ### Claude Desktop
 Desktop currently expects stdio servers; for an HTTP server use a bridge. **Connect Detected Clients** writes this entry for you:
 ```json
-{ "mcpServers": { "beckett": { "command": "npx", "args": ["-y", "mcp-remote@0.14.3", "http://127.0.0.1:8770/mcp"] } } }
+{ "mcpServers": { "beckett": { "command": "npx", "args": ["-y", "mcp-remote@0.19.1", "http://127.0.0.1:8770/mcp"] } } }
 ```
-The bridge package is pinned to an exact version on purpose: an unpinned `npx mcp-remote` runs whatever npm serves under that name every time Desktop launches, with the endpoint URL (and the token in it) in its arguments. Beckett raises the pin by hand with each release. An entry written before 1.16 runs an unpinned `mcp-remote`, and `doctor` warns about it. Press **Connect Detected Clients** once: it pins the version and refreshes the URL in place, and leaves a `cmd /c` wrapper, other arguments and `env` as they were.
+The bridge package is pinned to an exact version on purpose: an unpinned `npx mcp-remote` runs whatever npm serves under that name every time Desktop launches, with the endpoint URL (and the token in it) in its arguments. Beckett raises the pin by hand with each release, and an entry keeps the version it was written with until you press **Connect Detected Clients** again. An entry written before 1.16 runs an unpinned `mcp-remote`, and `doctor` warns about it. Press **Connect Detected Clients** once: it pins the version and refreshes the URL in place, and leaves a `cmd /c` wrapper, other arguments and `env` as they were.
 
 (Claude Code and Cursor connect to the URL directly, so prefer those.)
 
@@ -153,7 +153,8 @@ and saves it. You will see:
 | Var | Effect |
 |---|---|
 | `BECKETT_ENABLE=0` / `=1` | Force the server off / on (default: on when the plugin is enabled) |
-| `BECKETT_PORT=8770` | Change the port |
+| `BECKETT_PORT=8770` | Serve on exactly this port. When another program holds it, the server stays off and says why in the Output panel, on the dock and in `res://.beckett/endpoint.json` |
+| `BECKETT_PORT_WALK=1` | With `BECKETT_PORT`: take the next free port when that one is taken, as the project setting and the default do |
 | `BECKETT_TOKEN=…` | Require `Authorization: Bearer <token>` |
 | `BECKETT_AUTH=0` | Turn token auth off (local testing only: any local process can then call the server) |
 | `BECKETT_READONLY=1` | Block all mutating tools |
@@ -162,7 +163,7 @@ and saves it. You will see:
 | `BECKETT_ALLOW_OUTSIDE_READS=1` | Let the read tools open files outside the project (your switch, not the agent's). `=0` puts the confinement back over a project setting that a repository committed. Writes stay confined either way |
 | `BECKETT_IGNORE_ERROR_BREAKS=0` | Let a game that `play_scene` starts pause in the debugger at a script error (Godot 4.5+). `=1` forces the default (no pause) over a project setting of `false` |
 
-Project settings (Project Settings UI, persist in `project.godot`): `beckett/autostart` (default true), `beckett/auto_write_client_config` (default true), `beckett/port` (default 8770). Two more go under `[beckett]` in `project.godot`: `beckett/allow_outside_reads=true` lets the read tools leave the project (default off; `set_project_setting` refuses to turn it on, so you set it by hand) and `beckett/ignore_error_breaks=false` opts out of the no-pause launch for games `play_scene` starts (default on from Godot 4.5). The environment variable wins over either setting.
+Project settings (Project Settings UI, persist in `project.godot`): `beckett/autostart` (default true), `beckett/auto_write_client_config` (default true), `beckett/port` (default 8770; when it is busy the server walks up to nine ports on). Two more go under `[beckett]` in `project.godot`: `beckett/allow_outside_reads=true` lets the read tools leave the project (default off; `set_project_setting` refuses to turn it on, so you set it by hand) and `beckett/ignore_error_breaks=false` opts out of the no-pause launch for games `play_scene` starts (default on from Godot 4.5). The environment variable wins over either setting.
 
 ## Troubleshooting
 - **Client can't connect:** confirm the panel shows *Running*; check the port; the server is off until you Start it. A `401` means the client's config carries a stale token: press **Connect Detected Clients**, or **Rotate** on the Auth token row.
@@ -174,4 +175,6 @@ Project settings (Project Settings UI, persist in `project.godot`): `beckett/aut
 - **A read tool says `Refused to read ...`:** reads are confined to the project folder and `user://`. Use a `res://` path, or an absolute path inside the project. A link that leaves the project is refused by name, and so is a relative path or one with `..`. To read outside the project on purpose, set `allow_outside_reads=true` under `[beckett]` in `project.godot` or start the editor with `BECKETT_ALLOW_OUTSIDE_READS=1`; `doctor` warns while it is on.
 - **Runtime tools say the game is paused in the editor's debugger:** a script error or a breakpoint parked it. Press Continue (F12) in the editor's Debugger panel (the Game workspace's Suspend button is a different thing), then read `game_logs`, or call `stop_scene`, fix the script and `play_scene` again. Do not re-run the game outside the editor. On Godot 4.5+ a game that `play_scene` starts does not pause at script errors; one you start with F5 still does.
 - **Runtime tools say "game not running":** call `play_scene`, then `wait_until condition=game_connected` before `screenshot` / `get_remote_tree` / `runtime_get_property`.
-- **Two editors open:** they'd both try port 8770 — give one a different `BECKETT_PORT`.
+- **Two editors open:** the second one takes the next free port, and its project's client configs follow it. A port set with `BECKETT_PORT` does not move: the second editor stays off and the dock says `Not serving · port N taken`. It writes no client config while it is off, but a `.mcp.json` the project already has still names port N. In a copy of a project that file came from the original, so a client started in the copy reaches the original's editor (the first line of that editor's instructions names the original's folder), and the second editor's Output panel names the file. Give the second editor another `BECKETT_PORT`, or set `BECKETT_PORT_WALK=1`, and its configs follow the port it gets.
+- **Which editor did my client reach?** The first line of the server's instructions names the project folder it serves, and `doctor` reports it as `project.folder`. A script that calls Beckett directly reads the port from `res://.beckett/endpoint.json` and sends the header listed there under `request_header` (`Beckett-Project: <project folder>`). An editor that serves another folder then runs nothing and answers error -32010 with the folder it does serve. On Linux and macOS the folder is the physical path with links resolved, so copy it from that file instead of typing it.
+- **Which build is this?** `serverInfo.version` and `doctor`'s `beckett_build` read like `1.18.0+3f9a2c1d`: the version, then 8 hex digits of a fingerprint of the addon's files. `doctor`'s `build.tree` is `pristine` for an untouched package, `modified` after its files changed and `source` for a checkout.

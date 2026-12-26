@@ -5,6 +5,7 @@ class_name BeckettSignalTools
 ## Signal wiring: editor-persisted (CONNECT_PERSIST so it saves into the .tscn) and undoable.
 
 const Reflect := preload("res://addons/beckett/core/reflection.gd")
+const Journal := preload("res://addons/beckett/core/change_journal.gd")  # what op=undo can take back
 
 var server
 
@@ -57,7 +58,7 @@ func _connect_signal(args: Dictionary) -> Dictionary:
 	if from.is_connected(sig, cb):
 		return {"text": "already connected"}
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP connect_signal")
+	ur.create_action(Journal.step("MCP connect_signal"))
 	ur.add_do_method(from, "connect", sig, cb, Object.CONNECT_PERSIST)
 	ur.add_undo_method(from, "disconnect", sig, cb)
 	ur.commit_action()
@@ -79,7 +80,7 @@ func _disconnect_signal(args: Dictionary) -> Dictionary:
 	if not from.is_connected(sig, cb):
 		return {"error": "Not connected."}
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP disconnect_signal")
+	ur.create_action(Journal.step("MCP disconnect_signal"))
 	ur.add_do_method(from, "disconnect", sig, cb)
 	ur.add_undo_method(from, "connect", sig, cb, Object.CONNECT_PERSIST)
 	ur.commit_action()

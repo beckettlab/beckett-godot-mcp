@@ -12,6 +12,7 @@ const Reflect := preload("res://addons/beckett/core/reflection.gd")
 const Internals := preload("res://addons/beckett/core/internals.gd")  # instance_scene never puts one of Beckett's own scenes in the player's
 const PersistGuard := preload("res://addons/beckett/core/persist_guard.gd")
 const PathGuard := preload("res://addons/beckett/core/path_guard.gd")  # the read rule for a scene opened by path, the write rule for one saved to a path
+const Journal := preload("res://addons/beckett/core/change_journal.gd")  # what op=undo can take back
 const _RENAME_SHOWN := 8  # rewritten node paths a rename_node reply spells out in its text; the json lists every one
 
 var server  # mcp_server node
@@ -123,7 +124,7 @@ func _create_node(args: Dictionary) -> Dictionary:
 		node.name = str(args["name"])
 
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP create_node %s" % type)
+	ur.create_action(Journal.step("MCP create_node %s" % type))
 	ur.add_do_method(parent, "add_child", node)
 	ur.add_do_method(node, "set_owner", root)
 	ur.add_do_reference(node)
@@ -147,10 +148,12 @@ func _delete_node(args: Dictionary) -> Dictionary:
 		return {"error": "Node has no parent."}
 	var verdict := PersistGuard.verdict(root, node, PersistGuard.REMOVE)  # before: it reads the owner
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP delete_node %s" % node.name)
+	ur.create_action(Journal.step("MCP delete_node %s" % node.name))
 	ur.add_do_method(parent, "remove_child", node)
 	ur.add_undo_method(parent, "add_child", node)
-	ur.add_undo_method(node, "set_owner", root)
+	ur.add_undo_method(parent, "move_child", node, node.get_index())
+	for n in _owned_from_above(node):
+		ur.add_undo_method(n, "set_owner", n.owner)
 	ur.add_undo_reference(node)
 	ur.commit_action()
 	return PersistGuard.attach({"text": "deleted node %s" % str(args.get("target", ""))}, verdict)
@@ -189,7 +192,7 @@ func _rename_node(args: Dictionary) -> Dictionary:
 	# used to leave the camera's `follow = NodePath("../Barbarian")` behind (Pixvale, 2026-10-08).
 	var rewrites := _path_renames(root, node, new_name)
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP rename_node")
+	ur.create_action(Journal.step("MCP rename_node"))
 	ur.add_do_property(node, "name", new_name)
 	ur.add_undo_property(node, "name", node.name)
 	# The paths go in after the name, and on undo they go back after it, so a setter that looks its node up at once
@@ -234,13 +237,16 @@ func _reparent_node(args: Dictionary) -> Dictionary:
 	if bool(verdict["persisted"]):
 		verdict = PersistGuard.verdict(root, new_parent, PersistGuard.ADD)
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP reparent_node")
+	ur.create_action(Journal.step("MCP reparent_node"))
 	ur.add_do_method(old_parent, "remove_child", node)
 	ur.add_do_method(new_parent, "add_child", node)
 	ur.add_do_method(node, "set_owner", root)
 	ur.add_undo_method(new_parent, "remove_child", node)
 	ur.add_undo_method(old_parent, "add_child", node)
-	ur.add_undo_method(node, "set_owner", root)
+	ur.add_undo_method(old_parent, "move_child", node, node.get_index())
+	for n in _owned_from_above(node):
+		ur.add_do_method(n, "set_owner", root)
+		ur.add_undo_method(n, "set_owner", n.owner)
 	ur.commit_action()
 	return PersistGuard.attach({"text": "reparented %s under %s" % [node.name, new_parent.name],
 		"focus": {"kind": "node", "target": str(root.get_path_to(node))}}, verdict)
@@ -274,7 +280,7 @@ func _instance_scene(args: Dictionary) -> Dictionary:
 	if args.has("name"):
 		inst.name = str(args["name"])
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP instance_scene")
+	ur.create_action(Journal.step("MCP instance_scene"))
 	ur.add_do_method(parent, "add_child", inst)
 	ur.add_do_method(inst, "set_owner", root)
 	ur.add_do_reference(inst)
@@ -291,6 +297,7 @@ func _save_scene(args: Dictionary) -> Dictionary:
 		return {"error": "No scene is open to save."}
 	var path := str(args.get("path", ""))
 	if path.is_empty():
+		Journal.before_saves()
 		var err := EditorInterface.save_scene()  # returns Error
 		if err != OK:
 			return {"error": "save failed: %s" % error_string(err)}
@@ -300,6 +307,7 @@ func _save_scene(args: Dictionary) -> Dictionary:
 	var perr: String = PathGuard.write_path_error(path)
 	if not perr.is_empty():
 		return {"error": "%s: %s" % [path, perr]}
+	Journal.before_saves(path)
 	EditorInterface.save_scene_as(path, true)  # returns void
 	return {"text": "saved scene as %s" % path}
 
@@ -329,7 +337,7 @@ func _duplicate_node(args: Dictionary) -> Dictionary:
 	if args.has("name"):
 		dup.name = str(args["name"])
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP duplicate_node")
+	ur.create_action(Journal.step("MCP duplicate_node"))
 	ur.add_do_method(parent, "add_child", dup)
 	ur.add_do_method(self, "_own_recursive", dup, root)
 	ur.add_do_reference(dup)
@@ -350,7 +358,7 @@ func _move_node(args: Dictionary) -> Dictionary:
 	var from_index := node.get_index()
 	var to_index := int(args.get("to_index", from_index))
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
-	ur.create_action("MCP move_node")
+	ur.create_action(Journal.step("MCP move_node"))
 	ur.add_do_method(parent, "move_child", node, to_index)
 	ur.add_undo_method(parent, "move_child", node, from_index)
 	ur.commit_action()
@@ -361,6 +369,12 @@ func _move_node(args: Dictionary) -> Dictionary:
 
 
 # ---------------------------------------------------------------- helpers
+
+## The nodes of a branch whose owner is above it. remove_child takes that owner off every one of them, and a node
+## without an owner is not saved: whoever puts the branch back has to set them all again (the Scene dock does, too).
+static func _owned_from_above(branch: Node) -> Array:
+	return ([branch] + branch.find_children("*", "", true, false)).filter(func(n: Node) -> bool: return n.owner != null and n.owner.is_ancestor_of(branch))
+
 
 ## The node a target names in the open scene. The shared resolver (reflection.gd) answers, so this tool and every
 ## other one agree on what a target is, and on what no target may be: a node outside the open scene, or one of

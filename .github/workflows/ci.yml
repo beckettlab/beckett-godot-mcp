@@ -3,7 +3,7 @@
 # Authored in the monorepo (source of truth) and staged into the public Lite repo
 # by `pack.ps1 -StageDir` (see the .github staging block in pack.ps1). It boots the
 # zero-sidecar addon headless on Windows, Linux, and macOS against pinned Godot
-# builds and asserts the live MCP endpoint answers with the full 56-tool Lite
+# builds and asserts the live MCP endpoint answers with the full 57-tool Lite
 # surface - so a release can claim "Verified on Windows, Linux, macOS" with a green
 # badge on the repo.
 #
@@ -17,7 +17,7 @@
 # into a red run here. Bump BOTH pins per release - the current stable AND the next-
 # engine snapshot - per dev/RELEASE-PLAYBOOK.md section 1, step 2.
 #
-# The next-engine (4.8-dev) lane is continue-on-error and says "(experimental)" in its
+# The next-engine (4.9-dev) lane is continue-on-error and says "(experimental)" in its
 # job name: the badge must not be able to stay green silently while the engine people
 # are actually upgrading to is broken. Read the job list, not just the badge.
 #
@@ -47,7 +47,7 @@ jobs:
     name: "${{ matrix.os }} - Godot ${{ matrix.godot }}${{ matrix.experimental && ' (experimental)' || '' }}"
     runs-on: ${{ matrix.os }}
     # Only the snapshot lane may fail the run. matrix.experimental is null on every
-    # stable row and `null == true` is false, so those seven still gate the run.
+    # stable row and `null == true` is false, so those eight still gate the run.
     continue-on-error: ${{ matrix.experimental == true }}
     timeout-minutes: 25
     strategy:
@@ -56,10 +56,11 @@ jobs:
         # Engine pins - bump both stable and snapshot per release (see the header).
         #   4.4.1    version floor, Linux only (the parse-time floor every release
         #            has to hold; the other two OSes cannot break it independently)
-        #   4.6.3    previous stable, all three OSes
-        #   4.7.2    current stable, all three OSes - what the editor's own updater
+        #   4.6.3    the release line between, Linux only
+        #   4.7.2    previous stable, all three OSes
+        #   4.8      current stable, all three OSes - what the editor's own updater
         #            is pushing people onto, so it is the lane that must be honest
-        #   4.8-beta2 next-engine snapshot, Linux only, WARN-ONLY (see continue-on-error)
+        #   4.9-dev1 next-engine snapshot, Linux only, WARN-ONLY (see continue-on-error)
         # Measured billable minutes are 0 on BOTH repos this file lands in (public Lite
         # and the private monorepo; actions/runs/<id>/timing reports 0 for every OS on
         # each), and the jobs run in parallel under a ceiling of 20, so dropping mac/win
@@ -74,15 +75,17 @@ jobs:
           - os: ubuntu-latest
             godot: '4.7.2'
           - os: macos-latest
-            godot: '4.6.3'
-          - os: macos-latest
             godot: '4.7.2'
-          - os: windows-latest
-            godot: '4.6.3'
           - os: windows-latest
             godot: '4.7.2'
           - os: ubuntu-latest
-            godot: '4.8-beta2'
+            godot: '4.8'
+          - os: macos-latest
+            godot: '4.8'
+          - os: windows-latest
+            godot: '4.8'
+          - os: ubuntu-latest
+            godot: '4.9-dev1'
             experimental: true
 
     env:
@@ -109,12 +112,13 @@ jobs:
         env:
           GODOT_VERSION: ${{ matrix.godot }}
           RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
           CACHE_HIT: ${{ steps.cache-godot.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = 'Stop'
           $ver = $env:GODOT_VERSION
           # Two channels, one asset-naming rule. Pre-releases (dev/beta/rc) are published
-          # to godotengine/godot-builds and their tag IS the version ("4.8-dev7"); stable
+          # to godotengine/godot-builds and their tag IS the version ("4.9-dev1"); stable
           # releases live in godotengine/godot under "<ver>-stable". Either way the asset
           # names carry the tag verbatim, so derive the tag once and interpolate it.
           if ($ver -match '-(dev|beta|rc)\d*$') {
@@ -128,11 +132,16 @@ jobs:
           # Echo the derivation: a mis-derived tag should read as a wrong tag here rather
           # than as a bare 404 from the download three lines down.
           Write-Host "resolved '$ver' -> $repo @ $tag"
+          # The macOS editor is one zip per CPU from 4.8 on; up to 4.7 one universal zip.
+          $mac = 'universal'
+          if ([version]($ver -replace '-.*$') -ge [version]'4.8') {
+            $mac = if ($env:RUNNER_ARCH -eq 'X64') { 'x86_64' } else { 'arm64' }
+          }
           # Standard (non-mono) builds. Windows uses the *_console.exe variant so
           # headless output reaches stdout; it ships inside the win64.exe.zip.
           switch ($env:RUNNER_OS) {
             'Linux'   { $asset = "Godot_v${tag}_linux.x86_64.zip";   $inner = "Godot_v${tag}_linux.x86_64" }
-            'macOS'   { $asset = "Godot_v${tag}_macos.universal.zip"; $inner = "Godot.app/Contents/MacOS/Godot" }
+            'macOS'   { $asset = "Godot_v${tag}_macos.$mac.zip";      $inner = "Godot.app/Contents/MacOS/Godot" }
             'Windows' { $asset = "Godot_v${tag}_win64.exe.zip";       $inner = "Godot_v${tag}_win64_console.exe" }
             default   { throw "unsupported runner OS: $($env:RUNNER_OS)" }
           }
@@ -311,9 +320,9 @@ jobs:
           & "$env:GODOT_BIN" --headless --version | Out-Null
           $probe = @{ GodotExe = "$env:GODOT_BIN"; Port = [int]$env:BECKETT_CI_PORT; ProjectPath = '.' }
           if ($env:BECKETT_CI_EDITION -eq 'Full') {
-            ./tests/ci-smoke.ps1 @probe -Edition Full -ExpectedTools 92
+            ./tests/ci-smoke.ps1 @probe -Edition Full -ExpectedTools 93
           } else {
-            ./tests/ci-smoke.ps1 @probe -Edition Lite -ExpectedTools 56
+            ./tests/ci-smoke.ps1 @probe -Edition Lite -ExpectedTools 57
           }
 
       # Belt-and-suspenders: guarantee no Godot process outlives the job even if a

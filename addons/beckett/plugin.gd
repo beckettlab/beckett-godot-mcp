@@ -187,7 +187,8 @@ func _start_serving() -> void:
 ## project flag so we reveal once (first enable / first launch after update) and never
 ## fight the user's chosen layout afterward.
 func _reveal_dock_once() -> void:
-	if bool(ProjectSettings.get_setting("beckett/dock_revealed", false)):
+	# A headless run (`--headless --import`, CI) shows no dock, so it must not use up the one reveal.
+	if DisplayServer.get_name() == "headless" or bool(ProjectSettings.get_setting("beckett/dock_revealed", false)):
 		return
 	ProjectSettings.set_setting("beckett/dock_revealed", true)
 	ProjectSettings.save()
@@ -198,11 +199,14 @@ func _reveal_dock_once() -> void:
 func _bring_dock_to_front() -> void:
 	if not is_instance_valid(_dock):
 		return
+	# The tab is the TabContainer's own child on the way up: 4.6+ docks the control inside an EditorDock.
+	var tab: Node = _dock
 	var p: Node = _dock.get_parent()
 	while p != null and not (p is TabContainer):
+		tab = p
 		p = p.get_parent()
 	if p is TabContainer:
-		var idx := _dock.get_index()
+		var idx := tab.get_index()
 		if idx >= 0:
 			(p as TabContainer).current_tab = idx
 

@@ -25,10 +25,11 @@ const WORK_DIR := "res://.godot/beckett"
 ## The child's own log (it must not rotate the game's user://logs), and where to look when a check fails.
 const LOG_NAME := "validate_probe.log"
 const TIMEOUT_MS := 10000
-## A static initializer that throws while the script loads puts the child into a debugger
-## break. The warnings it had queued are flushed right behind the break message, so read on
-## for this long before ending the child.
-const BREAK_GRACE_MS := 150
+## A compile error, or a static initializer that throws while the script loads, puts the child into a
+## debugger break, and _read asks it where. The child flushes the warnings it had queued before it
+## answers, so with the answer everything is here. This is the longest wait for it; after that the
+## break is reported without its line.
+const BREAK_ANSWER_MS := 2000
 
 
 ## Compile `content` as `target_path` in a child process and collect what the engine says.
@@ -90,14 +91,14 @@ static func collect(content: String, target_path: String, probe: String = PROBE)
 
 
 ## Pump the socket until the child has said everything: it raises the token (nothing it reported
-## before is missing), or it breaks and the grace window runs out, or it exits, or the timeout hits.
+## before is missing), or it breaks and has said where, or it exits, or the timeout hits.
 static func _read(server: TCPServer, pid: int, token: String) -> Dictionary:
 	var deadline := Time.get_ticks_msec() + TIMEOUT_MS
 	var peer: StreamPeerTCP = null
 	var msgs: Array = []
-	var grace_until := -1
+	var answer_by := -1
 	while Time.get_ticks_msec() < deadline:
-		if grace_until > 0 and Time.get_ticks_msec() > grace_until:
+		if answer_by > 0 and Time.get_ticks_msec() > answer_by:
 			return {"messages": msgs, "ended": "break"}
 		if peer == null:
 			if server.is_connection_available():
@@ -114,16 +115,18 @@ static func _read(server: TCPServer, pid: int, token: String) -> Dictionary:
 					if is_done(m, token):
 						return {"messages": msgs, "ended": "done"}
 					msgs.append(m)
-					if str(m[0]) == "debug_enter" and grace_until < 0:
-						grace_until = Time.get_ticks_msec() + BREAK_GRACE_MS
+					if str(m[0]) == "stack_dump":
+						return {"messages": msgs, "ended": "break"}
+					if str(m[0]) == "debug_enter" and answer_by < 0:
+						answer_by = Time.get_ticks_msec() + BREAK_ANSWER_MS
 						# A compile error breaks BEFORE it is printed, so the break is the only report and it has no line.
-						# The stopped child answers this from its break loop (well inside the grace window), and for a
-						# compile error its one frame is the error's file and line (GDScriptLanguage::debug_get_stack_level_*).
+						# The stopped child answers this from its break loop, and for a compile error its one frame is the
+						# error's file and line (GDScriptLanguage::debug_get_stack_level_*).
 						# A message to the child is [command, thread, data], the thread being the one that broke.
 						peer.put_var(["get_stack_dump", m[1], []])
 			elif not OS.is_process_running(pid):
 				# A child that broke into the debugger and then went away has said all it will say.
-				return {"messages": msgs, "ended": "break" if grace_until > 0 else "exited"}
+				return {"messages": msgs, "ended": "break" if answer_by > 0 else "exited"}
 		OS.delay_msec(5)
 	return {"messages": msgs, "ended": "timeout"}
 

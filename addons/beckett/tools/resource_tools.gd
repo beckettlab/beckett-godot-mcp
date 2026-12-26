@@ -10,6 +10,7 @@ const Reflect := preload("res://addons/beckett/core/reflection.gd")
 const PersistGuard := preload("res://addons/beckett/core/persist_guard.gd")  # says when a save would drop the assignment
 const PathGuard := preload("res://addons/beckett/core/path_guard.gd")  # the write rule for a saved resource, the read rule for a loaded one
 const Internals := preload("res://addons/beckett/core/internals.gd")  # Beckett's own files are not the project's resources
+const Journal := preload("res://addons/beckett/core/change_journal.gd")  # what op=undo can take back
 
 
 var server
@@ -74,9 +75,11 @@ func _create_resource(args: Dictionary) -> Dictionary:
 	var perr: String = PathGuard.write_path_error(path)  # no "..", no control characters, no link that leaves the project
 	if not perr.is_empty():
 		return {"error": "%s: %s" % [path, perr]}
+	Journal.before(path)
 	var err := ResourceSaver.save(res, path)
 	if err != OK:
 		return {"error": "save failed: %s" % error_string(err)}
+	Journal.wrote(path)
 	if Engine.is_editor_hint():
 		EditorInterface.get_resource_filesystem().update_file(path)
 	return PathGuard.noted({"text": "created %s -> %s" % [cls, path]}, outside)
@@ -133,7 +136,7 @@ func _set_resource(args: Dictionary) -> Dictionary:
 	var home: Dictionary = PersistGuard.resource_home(obj as Resource, Reflect.open_scene_file()) if obj is Resource else {}
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
 	if ur != null:
-		ur.create_action("MCP set_resource %s" % prop)
+		ur.create_action(Journal.step("MCP set_resource %s" % prop, obj))
 		ur.add_do_property(obj, prop, value)
 		ur.add_undo_property(obj, prop, obj.get(prop))
 		ur.commit_action()

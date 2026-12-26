@@ -81,6 +81,8 @@ const _DELTA := {
 	# The human plays and reports; the agent launches, waits, and tails the log.
 	3: [
 		"play_scene", "stop_scene", "get_play_state", "wait_until", "logs_read",
+		# the project's own GUT / gdUnit4 suites, in a process of their own (v1.18)
+		"run_project_tests",
 	],
 	# L4 — SEE: the agent observes the RUNNING game, read-only (screenshot, live
 	# tree, find/read live nodes, perf, the runtime log stream). This tier is the

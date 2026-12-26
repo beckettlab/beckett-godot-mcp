@@ -12,6 +12,7 @@ const CallArgs := preload("res://addons/beckett/core/callargs.gd")
 const BuiltinApi := preload("res://addons/beckett/core/builtin_api.gd")
 const PersistGuard := preload("res://addons/beckett/core/persist_guard.gd")
 const PathGuard := preload("res://addons/beckett/core/path_guard.gd")  # why a res:// target would not resolve
+const Journal := preload("res://addons/beckett/core/change_journal.gd")  # what op=undo can take back
 
 ## What a built-in type result has to tell the agent, since call_method cannot take it.
 const BUILTIN_NOTE := "A built-in Variant type (a value, not an Object): call these methods on values in GDScript code. call_method and set_property work on Objects only."
@@ -389,7 +390,7 @@ func _set_property(args: Dictionary) -> Dictionary:
 	var before: Variant = obj.get(prop)
 	var ur: EditorUndoRedoManager = server.get_undo_redo()
 	if ur != null:
-		ur.create_action("MCP set_property %s.%s" % [target, prop])
+		ur.create_action(Journal.step("MCP set_property %s.%s" % [target, prop], obj))
 		ur.add_do_property(obj, prop, coerced)
 		ur.add_undo_property(obj, prop, before)
 		ur.commit_action()
@@ -479,7 +480,9 @@ func _save_to_disk(plan: Dictionary, res: Resource, prop: String, target: String
 	var file := str(plan["file"])
 	var fs := PathGuard._plain(file)  # the file's name as the reply shows it: no control character, no line break
 	var shown := Reflect.shown(value)
+	Journal.before_copy(file)
 	var err := ResourceSaver.save(plan["holder"], file, _save_flags())
+	Journal.wrote(file)
 	if err != OK:
 		return {"error": "set %s.%s = %s in the editor, but saving %s failed (%s): the file still holds the old value." % [target, prop, shown, fs, error_string(err)],
 			"suggestion": "Make %s writable, then call again with save=true (the value is already set)." % fs}
@@ -577,6 +580,9 @@ func _call_method(args: Dictionary) -> Dictionary:
 		if fit.has("value"):
 			prepared[1] = fit["value"]
 			loaded = fit
+	# No undo step goes with a call, so op=undo has to know which ones may have changed something.
+	if (int(CallArgs._method_meta(obj, method).get("flags", 0)) & METHOD_FLAG_CONST) == 0 and not method.get_slice("_", 0) in ["get", "is", "has", "can", "find"]:
+		Journal.touched(obj)
 	var ret: Variant = obj.callv(method, prepared)
 	var payload := {"result": Reflect.to_json_safe(ret)}
 	var warn := _stale_script_warning(obj)

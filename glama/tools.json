@@ -51,13 +51,33 @@
                             "openWorldHint":  false,
                             "readOnlyHint":  false
                         },
-        "description":  "Run several tool calls in one request, in order. steps = [{tool, args}]. Stops at the first failure (stop_on_error, default true). When a step fails, scene edits made by the batch are rolled back via the editor undo history (rollback, default true); file/resource writes are not. Use to collapse multi-step authoring (create node → set props → attach script) into one atomic call. ok per step means the handler completed - verify EFFECTS with a trailing read-back step (a get_* or describe_object call; assert_scene / assert_node_state in Full) before trusting a mutation batch.",
+        "description":  "Run several tool calls in one request, in order: steps = [{tool, args}]. Stops at the first failure (stop_on_error, default true) and then rolls back the batch\u0027s scene edits (rollback, default true), not its file and resource writes. ok per step only means the handler completed: verify effects with a trailing read-back step (get_* or describe_object; assert_scene / assert_node_state in Full). op=undo takes back what this session changed through Beckett (files, settings, scene edits), or with from=N change N and later. dry_run=true lists it first. Later work by hand stays.",
         "inputSchema":  {
                             "properties":  {
+                                               "dry_run":  {
+                                                               "description":  "undo: only list what it would do",
+                                                               "type":  "boolean"
+                                                           },
+                                               "from":  {
+                                                            "description":  "undo: this change and every later one",
+                                                            "type":  "integer"
+                                                        },
+                                               "op":  {
+                                                          "description":  "run (default) or undo",
+                                                          "enum":  [
+                                                                       "run",
+                                                                       "undo"
+                                                                   ],
+                                                          "type":  "string"
+                                                      },
                                                "rollback":  {
                                                                 "description":  "undo scene edits on failure (default true)",
                                                                 "type":  "boolean"
                                                             },
+                                               "session":  {
+                                                               "description":  "undo: another session, as the dry run lists it, or all",
+                                                               "type":  "string"
+                                                           },
                                                "steps":  {
                                                              "description":  "ordered [{tool: name, args: {...}}]",
                                                              "items":  {
@@ -70,9 +90,6 @@
                                                                      "type":  "boolean"
                                                                  }
                                            },
-                            "required":  [
-                                             "steps"
-                                         ],
                             "type":  "object"
                         },
         "name":  "batch_execute"
@@ -1066,6 +1083,49 @@
                             "type":  "object"
                         },
         "name":  "rescan_filesystem"
+    },
+    {
+        "annotations":  {
+                            "destructiveHint":  false,
+                            "openWorldHint":  false,
+                            "readOnlyHint":  false
+                        },
+        "description":  "Run the project\u0027s own GUT or gdUnit4 tests in a separate headless Godot: what passed and what failed, each failure with its message, file and line. A crash, a hang, a script that does not load or no tests found is reported as that, never as a pass. Without path: the framework\u0027s config, else res://test and res://tests. Answers within 15 s; a longer run gives a job_id to ask again. help(tool=\"run_project_tests\") has the reply fields.",
+        "inputSchema":  {
+                            "properties":  {
+                                               "cancel":  {
+                                                              "description":  "end the run",
+                                                              "type":  "boolean"
+                                                          },
+                                               "framework":  {
+                                                                 "description":  "default auto",
+                                                                 "enum":  [
+                                                                              "auto",
+                                                                              "gut",
+                                                                              "gdunit4"
+                                                                          ],
+                                                                 "type":  "string"
+                                                             },
+                                               "job_id":  {
+                                                              "description":  "wait on for this run",
+                                                              "type":  "string"
+                                                          },
+                                               "list_passed":  {
+                                                                   "description":  "also name the tests that passed",
+                                                                   "type":  "boolean"
+                                                               },
+                                               "path":  {
+                                                            "description":  "a folder, subfolders included, or one test script",
+                                                            "type":  "string"
+                                                        },
+                                               "timeout":  {
+                                                               "description":  "seconds until the run is ended, 5-3600 (default 300)",
+                                                               "type":  "integer"
+                                                           }
+                                           },
+                            "type":  "object"
+                        },
+        "name":  "run_project_tests"
     },
     {
         "annotations":  {

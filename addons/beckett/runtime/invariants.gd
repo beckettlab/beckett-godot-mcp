@@ -154,6 +154,14 @@ func results() -> Array:
 	return out
 
 
+## The result of the first rule that has been broken so far, {} while all of them hold: op=fuzz ends a try on it.
+func broken() -> Dictionary:
+	for it in _items:
+		if int(it["violations"]) > 0:
+			return result_of(it)
+	return {}
+
+
 static func result_of(it: Dictionary) -> Dictionary:
 	var checked := int(it["checked"])
 	var violations := int(it["violations"])
@@ -300,8 +308,8 @@ static func operands_of(src: String, depth: int = 0) -> Array:
 	return out
 
 
-## Cut `src` at every top-level and / or / && / || (not inside (), [], {} or a string).
-static func _split_logic(src: String) -> Array:
+## Cut `src` at every top-level and / or / && / || (not inside (), [], {} or a string), or at those of one kind (`only`).
+static func _split_logic(src: String, only := "") -> Array:
 	var out: Array = []
 	var depth := 0
 	var quote := ""
@@ -325,7 +333,7 @@ static func _split_logic(src: String) -> Array:
 		elif c == ")" or c == "]" or c == "}":
 			depth -= 1
 		elif depth == 0:
-			var skip := _logic_len(src, i)
+			var skip := _logic_len(src, i, only)
 			if skip > 0:
 				out.append(src.substr(start, i - start))
 				i += skip
@@ -336,12 +344,12 @@ static func _split_logic(src: String) -> Array:
 	return out
 
 
-## Length of a logical connective starting at i (&&, ||, and, or at a word boundary), else 0.
-static func _logic_len(src: String, i: int) -> int:
+## Length of a logical connective starting at i (&&, ||, and, or at a word boundary), else 0. `only`: "and", "or" or "" for both.
+static func _logic_len(src: String, i: int, only := "") -> int:
 	var two := src.substr(i, 2)
-	if two == "&&" or two == "||":
+	if (two == "&&" and only != "or") or (two == "||" and only != "and"):
 		return 2
-	for word in ["and", "or"]:
+	for word in (["and", "or"] if only.is_empty() else [only]):
 		var w: String = word
 		if src.substr(i, w.length()) == w and (i == 0 or not _is_ident(src[i - 1])) \
 				and (i + w.length() >= src.length() or not _is_ident(src[i + w.length()])):
@@ -388,6 +396,12 @@ static func _strip_wrapping(s: String) -> String:
 		t = t.substr(1).strip_edges()
 	elif t.begins_with("not ") or t.begins_with("not("):
 		t = t.substr(3).strip_edges()
+	return _unwrapped(t)
+
+
+## Drop every pair of parentheses that wraps the whole text.
+static func _unwrapped(s: String) -> String:
+	var t := s.strip_edges()
 	while t.length() >= 2 and t.begins_with("(") and t.ends_with(")") and _closes_at_end(t):
 		t = t.substr(1, t.length() - 2).strip_edges()
 	return t
